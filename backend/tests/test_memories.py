@@ -15,7 +15,21 @@ from app.services.memory import CandidateList, _similarity
 
 
 class MemoryAndIsolationTests(unittest.TestCase):
-    def test_gemini_payload_labels_all_three_context_sources(self):
+    def setUp(self):
+        main._rate_buckets.clear()
+        self.lock_patches = (
+            patch.object(main, "lock_active_user", return_value=None),
+            patch.object(memory_service, "lock_active_user", return_value=None),
+        )
+        for lock_patch in self.lock_patches:
+            lock_patch.start()
+
+    def tearDown(self):
+        for lock_patch in reversed(self.lock_patches):
+            lock_patch.stop()
+        main._rate_buckets.clear()
+
+    def test_gemini_payload_separates_policy_history_and_context_data(self):
         class Response:
             def raise_for_status(self): pass
             def json(self): return {"candidates": [{"content": {"parts": [{"text": "A useful reply."}]}}]}
@@ -31,14 +45,62 @@ class MemoryAndIsolationTests(unittest.TestCase):
         past = [{"content": "My final-year project detects crop disease.", "created_at": "2026-01-01T00:00:00+00:00"}]
         with patch.dict(os.environ, {"GEMINI_API_KEY": "mock-key"}), patch.object(main.httpx, "AsyncClient", return_value=Client()):
             reply = asyncio.run(main._gemini(messages, [fact], past_excerpts=past))
-        prompt = captured["payload"]["systemInstruction"]["parts"][0]["text"]
+        payload = captured["payload"]
+        prompt = payload["systemInstruction"]["parts"][0]["text"]
         self.assertEqual(reply, "A useful reply.")
-        self.assertIn("CURRENT CONVERSATION MESSAGES", prompt)
-        self.assertIn("SELECTED SAVED FACTS", prompt)
-        self.assertIn("Likes concise replies", prompt)
-        self.assertIn("RELEVANT PAST-CHAT EXCERPTS", prompt)
-        self.assertIn("crop disease", prompt)
-        self.assertEqual(captured["payload"]["contents"][0]["parts"][0]["text"], messages[0]["content"])
+        self.assertEqual(prompt, main.SYSTEM)
+        self.assertNotIn("Likes concise replies", prompt)
+        self.assertEqual(payload["contents"][0]["role"], "user")
+        self.assertEqual(payload["contents"][0]["parts"][0]["text"], messages[0]["content"])
+        self.assertEqual(len(payload["contents"][0]["parts"]), 2)
+        data_part = payload["contents"][0]["parts"][1]["text"]
+        self.assertIn("Likes concise replies", data_part)
+        self.assertIn("crop disease", data_part)
+        self.assertIn("display_name", data_part)
+        self.assertNotIn(messages[0]["content"], prompt)
+
+    def test_gemini_history_is_sent_once_with_existing_roles(self):
+        class Response:
+            def raise_for_status(self): pass
+            def json(self): return {"candidates": [{"content": {"parts": [{"text": "A useful reply."}]}}]}
+        class Client:
+            async def __aenter__(self): return self
+            async def __aexit__(self, *_): pass
+            async def post(self, _url, **kwargs):
+                captured["payload"] = kwargs["json"]
+                return Response()
+        captured = {}
+        messages = [{"role": "user", "content": "Hello"}, {"role": "assistant", "content": "Hi"}, {"role": "user", "content": "How are you?"}]
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "mock-key"}), patch.object(main.httpx, "AsyncClient", return_value=Client()):
+            asyncio.run(main._gemini(messages))
+        contents = captured["payload"]["contents"]
+        self.assertEqual([turn["role"] for turn in contents], ["user", "model", "user"])
+        self.assertEqual([turn["parts"][0]["text"] for turn in contents], ["Hello", "Hi", "How are you?"])
+        self.assertEqual(sum(turn["parts"][0]["text"] == "Hello" for turn in contents), 1)
+
+    def test_generated_replies_and_titles_fall_back_when_contact_info_is_present(self):
+        class Response:
+            def __init__(self, text): self.text = text
+            def raise_for_status(self): pass
+            def json(self): return {"candidates": [{"content": {"parts": [{"text": self.text}]}}]}
+        class Client:
+            def __init__(self, text): self.text = text
+            async def __aenter__(self): return self
+            async def __aexit__(self, *_): pass
+            async def post(self, *_args, **_kwargs): return Response(self.text)
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "mock-key"}), patch.object(main.httpx, "AsyncClient", return_value=Client("Visit https://example.com")):
+            reply = asyncio.run(main._gemini([{"role": "user", "content": "Help"}]))
+        self.assertEqual(reply, main.FALLBACK_REPLY)
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "mock-key"}), patch.object(main.httpx, "AsyncClient", return_value=Client("Contact @buddy_support")):
+            title = asyncio.run(main._generate_conversation_title("Help"))
+        self.assertEqual(title, main.FALLBACK_CONVERSATION_TITLE)
+
+    def test_quick_chat_rechecks_reply_before_returning_it(self):
+        from fastapi.testclient import TestClient
+        with patch.object(main, "_gemini", new=AsyncMock(return_value="Email me at person@example.com")):
+            response = TestClient(main.app).post("/chat", json={"mode": "quick", "message": "Help"})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["reply"], main.FALLBACK_REPLY)
 
     def test_transcript_recall_excludes_sensitive_and_tombstoned_text(self):
         self.assertTrue(memory_service._TRANSCRIPT_SENSITIVE.search("I am taking medication for a health condition."))
@@ -222,6 +284,7 @@ class MemoryAndIsolationTests(unittest.TestCase):
             def scalar(self, _): return None
             def scalars(self, _): return []
             def commit(self): pass
+            def flush(self): pass
             def add(self, _): pass
         db = Db()
         captured = []
@@ -259,6 +322,7 @@ class MemoryAndIsolationTests(unittest.TestCase):
             def scalar(self, _): return None
             def scalars(self, _): return []
             def commit(self): pass
+            def flush(self): pass
             def add(self, _): pass
         client = TestClient(main.app); db = Db(); captured = []
         client.app.dependency_overrides[main.optional_chat_user] = lambda: user
@@ -367,6 +431,49 @@ class MemoryAndIsolationTests(unittest.TestCase):
         saved = next(row for row in db.added if isinstance(row, Memory))
         self.assertEqual(saved.content, "Prefers concise answers")
         self.assertEqual(saved.user_id, user.id)
+
+    def test_unsafe_memory_candidate_is_rejected_and_unsafe_followup_is_dropped(self):
+        user = SimpleNamespace(id=uuid.uuid4())
+        raw = {"memories": [
+            {"content": "My contact is jane@example.com", "category": "preferences", "sensitive": False,
+             "confidence": .99, "evidence": "My contact is jane@example.com"},
+            {"content": "Prefers concise replies", "category": "preferences", "sensitive": False,
+             "confidence": .95, "evidence": "I prefer concise replies",
+             "follow_up_question": "Could @friend tell me about replies?"},
+        ]}
+        response = MagicMock()
+        response.json.return_value = {"candidates": [{"content": {"parts": [{"text": json.dumps(raw)}]}}]}
+        client = MagicMock()
+        client.__aenter__ = AsyncMock(return_value=client)
+        client.__aexit__ = AsyncMock(return_value=None)
+        client.post = AsyncMock(return_value=response)
+
+        class Db:
+            def __init__(self): self.scalar_calls = 0; self.added = []; self.committed = False
+            def scalar(self, _):
+                self.scalar_calls += 1
+                return uuid.uuid4() if self.scalar_calls < 3 else 0
+            def add(self, row): self.added.append(row)
+            def flush(self): pass
+            def commit(self): self.committed = True
+
+        db = Db()
+        outcomes = memory_service._outcomes()
+        user_message = "My contact is jane@example.com. I prefer concise replies."
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "test-key", "PGVECTOR_ENABLED": "false"}), \
+             patch.object(memory_service, "vector_schema_available", return_value=False), \
+             patch.object(memory_service.httpx, "AsyncClient", return_value=client):
+            asyncio.run(memory_service.extract_and_store(
+                db, user, uuid.uuid4(), [{"role": "user", "content": user_message}], [], outcome=outcomes,
+            ))
+
+        saved = [row for row in db.added if isinstance(row, Memory)]
+        self.assertEqual(len(saved), 1)
+        self.assertEqual(saved[0].content, "Prefers concise replies")
+        self.assertIsNone(saved[0].follow_up_question)
+        self.assertEqual(outcomes["rejected"], 1)
+        self.assertEqual(outcomes["saved"], 1)
+        self.assertTrue(db.committed)
 
     def test_deletion_fingerprint_suppresses_a_retried_old_chat_fact(self):
         user = SimpleNamespace(id=uuid.uuid4())

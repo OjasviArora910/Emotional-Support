@@ -1,0 +1,154 @@
+"""Backend-only Gemini API client with a fixed destination and operation set."""
+import os
+import re
+import threading
+import time
+from datetime import date, datetime, timezone
+from typing import Literal
+from urllib.parse import urlsplit
+
+import httpx
+
+from app.services.audit import record_gemini_operation
+
+Purpose = Literal["chat", "title", "memory", "embedding"]
+Operation = Literal["generateContent", "embedContent"]
+GEMINI_HOST = "generativelanguage.googleapis.com"
+_PURPOSE_KEYS = {
+    "chat": "GEMINI_CHAT_API_KEY",
+    "title": "GEMINI_TITLE_API_KEY",
+    "memory": "GEMINI_MEMORY_API_KEY",
+    "embedding": "GEMINI_EMBEDDING_API_KEY",
+}
+_MODEL_PATTERN = re.compile(r"[A-Za-z0-9._-]+\Z")
+DEFAULT_DAILY_CALL_LIMIT = 1000
+
+
+class GeminiDailyCallLimitExceeded(RuntimeError):
+    """Raised when the process-local UTC-day provider-call budget is exhausted."""
+
+
+class DailyProviderCallLimiter:
+    """Atomic per-process counter; suitable for single-worker local development only."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._day: date | None = None
+        self._reserved_calls = 0
+
+    def reserve(self, limit: int, now: datetime | None = None) -> None:
+        if limit < 1:
+            raise ValueError("Gemini daily call limit must be a positive integer.")
+        current = now or datetime.now(timezone.utc)
+        if current.tzinfo is None or current.utcoffset() is None:
+            raise ValueError("Gemini daily call limiter requires a timezone-aware clock.")
+        current_day = current.astimezone(timezone.utc).date()
+        with self._lock:
+            if self._day != current_day:
+                self._day = current_day
+                self._reserved_calls = 0
+            if self._reserved_calls >= limit:
+                raise GeminiDailyCallLimitExceeded(
+                    "Gemini daily provider-call limit reached; it resets at 00:00 UTC."
+                )
+            self._reserved_calls += 1
+
+
+_daily_call_limiter = DailyProviderCallLimiter()
+
+
+def _configured_daily_call_limit() -> int:
+    raw_limit = os.getenv("GEMINI_DAILY_CALL_LIMIT", "").strip()
+    if not raw_limit:
+        return DEFAULT_DAILY_CALL_LIMIT
+    try:
+        limit = int(raw_limit)
+    except ValueError as exc:
+        raise RuntimeError("GEMINI_DAILY_CALL_LIMIT must be a positive integer.") from exc
+    if limit < 1:
+        raise RuntimeError("GEMINI_DAILY_CALL_LIMIT must be a positive integer.")
+    return limit
+
+
+def api_key_for(purpose: Purpose) -> str | None:
+    """Prefer a purpose-specific key; allow the legacy shared key unless disabled."""
+    specific_key = os.getenv(_PURPOSE_KEYS[purpose], "").strip()
+    if specific_key:
+        return specific_key
+    disable_fallback = os.getenv("GEMINI_DISABLE_SHARED_KEY_FALLBACK", "false").strip().lower()
+    if disable_fallback in {"1", "true", "yes", "on"}:
+        return None
+    shared_key = os.getenv("GEMINI_API_KEY", "").strip()
+    return shared_key or None
+
+
+def _endpoint(model: str, operation: str) -> str:
+    if operation not in {"generateContent", "embedContent"}:
+        raise ValueError("Gemini operation is not allowed.")
+    if not _MODEL_PATTERN.fullmatch(model):
+        raise ValueError("Gemini model name is invalid.")
+    url = f"https://{GEMINI_HOST}/v1beta/models/{model}:{operation}"
+    parsed = urlsplit(url)
+    if parsed.scheme != "https" or parsed.hostname != GEMINI_HOST or parsed.port is not None or parsed.username or parsed.password:
+        raise ValueError("Gemini destination is not allowed.")
+    return url
+
+
+def _reject_tool_declarations(value: object) -> None:
+    if isinstance(value, dict):
+        if any(str(key).casefold() in {"tools", "toolconfig", "functiondeclarations", "function_declarations"} for key in value):
+            raise ValueError("Gemini tool declarations are not allowed.")
+        for nested in value.values():
+            _reject_tool_declarations(nested)
+    elif isinstance(value, (list, tuple)):
+        for nested in value:
+            _reject_tool_declarations(nested)
+
+
+async def post_json(
+    purpose: Purpose,
+    operation: Operation,
+    model: str,
+    payload: dict,
+    timeout: float,
+) -> httpx.Response:
+    """POST JSON only to the fixed Gemini host, without following redirects."""
+    url = _endpoint(model, operation)
+    _reject_tool_declarations(payload)
+    key = api_key_for(purpose)
+    if not key:
+        raise RuntimeError(f"Gemini is not configured for {purpose}.")
+    started = time.monotonic()
+    try:
+        async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
+            try:
+                _daily_call_limiter.reserve(_configured_daily_call_limit())
+            except GeminiDailyCallLimitExceeded:
+                record_gemini_operation(
+                    operation, model, "daily_limit_exceeded", None, None,
+                    int((time.monotonic() - started) * 1000),
+                )
+                raise
+            response = await client.post(url, headers={"x-goog-api-key": key}, json=payload)
+            response.raise_for_status()
+        try:
+            body = response.json()
+        except ValueError:
+            record_gemini_operation(operation, model, "invalid_response", getattr(response, "status_code", None), None, int((time.monotonic() - started) * 1000))
+            raise
+        if not isinstance(body, dict):
+            record_gemini_operation(operation, model, "invalid_response", getattr(response, "status_code", None), None, int((time.monotonic() - started) * 1000))
+            raise ValueError("Gemini returned an invalid response.")
+        usage = body.get("usageMetadata")
+        record_gemini_operation(
+            operation, model, "success", getattr(response, "status_code", None),
+            usage if isinstance(usage, dict) else None,
+            int((time.monotonic() - started) * 1000),
+        )
+        return response
+    except httpx.HTTPStatusError as exc:
+        record_gemini_operation(operation, model, "provider_error", exc.response.status_code, None, int((time.monotonic() - started) * 1000))
+        raise
+    except httpx.HTTPError:
+        record_gemini_operation(operation, model, "provider_error", None, None, int((time.monotonic() - started) * 1000))
+        raise

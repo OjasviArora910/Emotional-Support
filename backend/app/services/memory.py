@@ -14,6 +14,11 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.db.models import Conversation, Memory, MemoryConsent, MemoryEmbedding, MemoryEvent, Message, User
+from app.services.gemini_client import api_key_for, post_json
+from app.services.output_validation import contains_blocked_contact_info
+from app.services.pii import sanitize_text
+from app.services.audit import add_source
+from app.services.deletion import lock_active_user
 
 Category = Literal["user_profile", "relationships", "life_events", "preferences", "open_threads"]
 logger = logging.getLogger("buddy.memory")
@@ -127,6 +132,10 @@ def _tombstoned_excerpt(content: str, fingerprints: set[str]) -> bool:
 def past_chat_retrieve(db: Session, user: User, current_conversation_id, query: str,
                        memories: list[Memory] | None = None, limit: int = 3) -> list[dict]:
     """Owner-scoped PostgreSQL text search over user-authored older messages."""
+    sanitized_query = sanitize_text(query)
+    if sanitized_query.blocked:
+        return []
+    query = sanitized_query.value
     terms = _canonical_terms(query)
     aliases = set().union(*(_TOPIC_ALIASES.get(term, set()) for term in terms)) if terms else set()
     search_terms = sorted((terms | aliases) - _RECALL_STOPWORDS)[:64]
@@ -184,7 +193,10 @@ def past_chat_retrieve(db: Session, user: User, current_conversation_id, query: 
     result = []
     seen = set()
     for message, relevance in rows:
-        content = message.content.strip()[:600]
+        sanitized_content = sanitize_text(message.content)
+        if sanitized_content.blocked:
+            continue
+        content = sanitized_content.value.strip()[:600]
         normalized_terms = _canonical_terms(content)
         # A single generic match (such as the word "work" in an earlier question)
         # is not enough evidence to treat a message as a useful remembered detail.
@@ -201,6 +213,8 @@ def past_chat_retrieve(db: Session, user: User, current_conversation_id, query: 
             continue
         seen.add(key)
         result.append({"content": content[:600], "created_at": message.created_at.isoformat() if message.created_at else None})
+        add_source("past_message", message.id)
+        add_source("conversation", message.conversation_id)
         if len(result) >= limit:
             break
     return result
@@ -235,12 +249,12 @@ def _similarity(a: str, b: str) -> float:
     return len(left & right) / max(1, len(left | right))
 
 async def embed_text(text: str, task_type: str = "RETRIEVAL_DOCUMENT") -> list[float]:
-    key = os.getenv("GEMINI_API_KEY")
-    if not key: raise RuntimeError("Gemini is not configured for embeddings")
+    sanitized_text = sanitize_text(text)
+    if sanitized_text.blocked:
+        raise ValueError("High-risk content cannot be embedded.")
+    if not api_key_for("embedding"): raise RuntimeError("Gemini is not configured for embeddings")
     model = os.getenv("GEMINI_EMBEDDING_MODEL", "gemini-embedding-001")
-    async with httpx.AsyncClient(timeout=20) as client:
-        response = await client.post(f"https://generativelanguage.googleapis.com/v1beta/models/{model}:embedContent", headers={"x-goog-api-key": key}, json={"model": f"models/{model}", "content": {"parts": [{"text": text}]}, "taskType": task_type, "outputDimensionality": 768})
-        response.raise_for_status()
+    response = await post_json("embedding", "embedContent", model, {"model": f"models/{model}", "content": {"parts": [{"text": sanitized_text.value}]}, "taskType": task_type, "outputDimensionality": 768}, 20)
     values = response.json()["embedding"]["values"]
     if not isinstance(values, list) or len(values) != 768 or not all(isinstance(x, (int, float)) for x in values): raise ValueError("Invalid Gemini embedding")
     return values
@@ -250,6 +264,7 @@ async def extract_and_store(
     source_message_ids: list[object] | None = None, outcome: dict | None = None, commit: bool = True,
 ) -> list[dict]:
     """Extract user-evidenced facts; durable completion markers share the memory transaction."""
+    lock_active_user(db, user.id)
     outcomes = outcome if outcome is not None else _outcomes()
     suggestions: list[dict] = []
     active_consent = db.scalar(select(MemoryConsent.id).where(
@@ -261,26 +276,40 @@ async def extract_and_store(
         _log_outcomes(outcomes)
         return suggestions
 
-    key = os.getenv("GEMINI_API_KEY")
-    if not key:
+    if not api_key_for("memory"):
         outcomes["provider_failure"] += 1
         _log_outcomes(outcomes)
         return suggestions
-    user_text = [m["content"] for m in messages if m["role"] == "user"]
+    safe_messages = []
+    for message in messages:
+        sanitized = sanitize_text(message["content"])
+        if sanitized.blocked:
+            outcomes["rejected"] += 1
+            _log_outcomes(outcomes)
+            return suggestions
+        safe_messages.append({**message, "content": sanitized.value})
+    user_text = [m["content"] for m in safe_messages if m["role"] == "user"]
     allowed_evidence = [value.casefold() for value in user_text]
+    safe_existing = []
+    for memory in existing:
+        sanitized = sanitize_text(memory.content)
+        if not sanitized.blocked:
+            safe_existing.append({"id": str(memory.id), "content": sanitized.value, "category": memory.category})
+    for message_id in source_message_ids or ():
+        add_source("message", message_id)
+    for memory in existing:
+        add_source("memory", memory.id)
     payload = {
         "systemInstruction": {"parts": [{"text": EXTRACTION_SYSTEM}]},
         "contents": [{"role": "user", "parts": [{"text": json.dumps({
-            "conversation": messages[-12:],
-            "existing_memories": [{"id": str(m.id), "content": m.content, "category": m.category} for m in existing],
+            "conversation": safe_messages[-12:],
+            "existing_memories": safe_existing,
         }, ensure_ascii=False)}]}],
         "generationConfig": {"temperature": 0.1, "maxOutputTokens": 900, "responseMimeType": "application/json"},
     }
     model = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
     try:
-        async with httpx.AsyncClient(timeout=25) as client:
-            response = await client.post(f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent", headers={"x-goog-api-key": key}, json=payload)
-            response.raise_for_status()
+        response = await post_json("memory", "generateContent", model, payload, 25)
         raw = "".join(part.get("text", "") for part in response.json()["candidates"][0]["content"]["parts"] if isinstance(part, dict))
         parsed_candidates = CandidateList.model_validate_json(raw)
     except httpx.HTTPError:
@@ -324,7 +353,11 @@ async def extract_and_store(
     explicit_resolution = re.compile(r"\b(?:resolved|fixed|better now|feeling better|recovered|finished|completed|over now|no longer (?:sick|unwell|a problem))\b", re.I)
 
     for resolution in parsed_candidates.resolutions:
-        exact_evidence = resolution.evidence.strip()
+        safe_evidence = sanitize_text(resolution.evidence)
+        if safe_evidence.blocked:
+            outcomes["rejected"] += 1
+            continue
+        exact_evidence = safe_evidence.value.strip()
         target = next((memory for memory in existing if str(memory.id) == resolution.memory_id), None)
         if (target is None or target.category not in {"open_threads", "life_events"}
                 or not any(exact_evidence.casefold() in value.casefold() for value in user_text)
@@ -340,7 +373,20 @@ async def extract_and_store(
         outcomes["resolved"] = outcomes.get("resolved", 0) + 1
 
     for item in candidates:
+        if contains_blocked_contact_info(item.content):
+            outcomes["rejected"] += 1
+            continue
+        safe_content = sanitize_text(item.content)
+        safe_evidence = sanitize_text(item.evidence)
+        if safe_content.blocked or safe_evidence.blocked:
+            outcomes["rejected"] += 1
+            continue
+        item.content = safe_content.value
+        item.evidence = safe_evidence.value
         evidence = item.evidence.strip().casefold()
+        if contains_blocked_contact_info(item.content):
+            outcomes["rejected"] += 1
+            continue
         if not evidence or not any(evidence in text for text in allowed_evidence) or item.confidence < .82:
             outcomes["rejected"] += 1
             continue
@@ -378,6 +424,13 @@ async def extract_and_store(
 
         follow_up = None
         follow_up_question = item.follow_up_question.strip() if item.follow_up_question else None
+        if follow_up_question:
+            sanitized_question = sanitize_text(follow_up_question)
+            follow_up_question = None if (
+                sanitized_question.blocked or contains_blocked_contact_info(follow_up_question)
+            ) else sanitized_question.value
+        if follow_up_question and contains_blocked_contact_info(follow_up_question):
+            follow_up_question = None
         if follow_up_question and (not follow_up_question.endswith("?") or not (_tokens(follow_up_question) & _tokens(evidence))):
             follow_up_question = None
         if item.category not in preferences and item.event_at is None:
@@ -443,6 +496,7 @@ async def extract_and_store(
 
 async def process_one_pending_extraction(db: Session, user: User, exclude_message_ids: set[str] | None = None) -> tuple[list[dict], set[str], dict[str, int]]:
     """Retry one oldest unprocessed opted-in user message from PostgreSQL."""
+    lock_active_user(db, user.id)
     attempted: set[str] = set()
     outcomes = _outcomes()
     suggestions: list[dict] = []
@@ -498,6 +552,10 @@ async def process_one_pending_extraction(db: Session, user: User, exclude_messag
     return suggestions, attempted, outcomes
 
 def lexical_retrieve(db: Session, user: User, query: str) -> list[Memory]:
+    sanitized_query = sanitize_text(query)
+    if sanitized_query.blocked:
+        return []
+    query = sanitized_query.value
     now = datetime.now(timezone.utc)
     rows = list(db.scalars(select(Memory).where(Memory.user_id == user.id, Memory.status == "active", Memory.sensitivity == "non_sensitive", (Memory.expires_at.is_(None) | (Memory.expires_at > now))).order_by(Memory.updated_at.desc()).limit(50)))
     terms = _canonical_terms(query)
@@ -511,10 +569,16 @@ def lexical_retrieve(db: Session, user: User, query: str) -> list[Memory]:
         scored = [(score, m) for score, m in scored if len(terms & _canonical_terms(m.content)) >= 2]
     scored.sort(key=lambda pair: (pair[0], pair[1].updated_at or now), reverse=True)
     rows = [m for _, m in scored]
+    for memory in rows[:5]:
+        add_source("memory", memory.id)
     return rows[:5]
 
 async def retrieve(db: Session, user: User, query: str) -> list[Memory]:
     """Semantic cosine search, combined with recency; lexical fallback on provider/schema outage."""
+    sanitized_query = sanitize_text(query)
+    if sanitized_query.blocked:
+        return []
+    query = sanitized_query.value
     now = datetime.now(timezone.utc)
     try:
         if not vector_schema_available(db): return lexical_retrieve(db, user, query)
@@ -526,7 +590,10 @@ async def retrieve(db: Session, user: User, query: str) -> list[Memory]:
             relevant = [(pair, _recall_score(query, pair[0])) for pair in rows]
             relevant = [(pair, score) for pair, score in relevant if score is not None]
             ranked = sorted(relevant, key=lambda item: (1 - float(item[0].distance) + .04 * item[1], item[0][0].updated_at or now), reverse=True)
-            return [pair[0] for pair, _ in ranked[:5]]
+            result = [pair[0] for pair, _ in ranked[:5]]
+            for memory in result:
+                add_source("memory", memory.id)
+            return result
     except Exception:
         pass
     return lexical_retrieve(db, user, query)

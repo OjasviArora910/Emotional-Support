@@ -160,9 +160,20 @@ class LearningAndFollowUpTests(unittest.TestCase):
     def setUp(self):
         try:
             self.engine = make_engine()
-            with self.engine.connect() as connection: connection.execute(text("select 1"))
+            with self.engine.connect() as connection:
+                connection.execute(text("select 1"))
+                migration_ready = connection.execute(text("""
+                    SELECT to_regclass('public.deletion_tombstones') IS NOT NULL
+                       AND EXISTS (
+                           SELECT 1 FROM information_schema.columns
+                           WHERE table_schema='public' AND table_name='users'
+                             AND column_name='deletion_requested_at'
+                       )
+                """)).scalar()
         except Exception as exc:
             self.skipTest(f"PostgreSQL unavailable ({type(exc).__name__})")
+        if not migration_ready:
+            self.skipTest("Configured PostgreSQL is at 0005 without deletion migration 0007; refusing to write tests into the unmigrated public schema.")
 
     def learn_cat(self, h, token):
         """Chat A: the user simply talks; no Memories page, no 'remember this'."""

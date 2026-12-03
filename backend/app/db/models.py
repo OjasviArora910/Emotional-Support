@@ -1,6 +1,6 @@
 import uuid
 from datetime import datetime, timezone
-from sqlalchemy import Boolean, CheckConstraint, DateTime, Float, ForeignKey, Index, String, Text, UniqueConstraint, func
+from sqlalchemy import Boolean, CheckConstraint, DateTime, Float, ForeignKey, Index, Integer, Numeric, String, Text, UniqueConstraint, func
 from sqlalchemy.dialects.postgresql import UUID, JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from pgvector.sqlalchemy import Vector
@@ -19,6 +19,7 @@ class User(Base):
     email: Mapped[str | None] = mapped_column(String(320))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+    deletion_requested_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     conversations: Mapped[list["Conversation"]] = relationship(cascade="all, delete-orphan")
     preferences: Mapped["UserPreference"] = relationship(cascade="all, delete-orphan", uselist=False)
 
@@ -104,4 +105,73 @@ class MemoryEvent(Base):
     memory_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("memories.id", ondelete="SET NULL"), index=True)
     event_type: Mapped[str] = mapped_column(String(40), nullable=False)
     event_metadata: Mapped[dict] = mapped_column(JSONB, default=dict, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class AuditRequest(Base):
+    __tablename__ = "audit_requests"
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    request_id: Mapped[str] = mapped_column(String(80), nullable=False, index=True)
+    actor_user_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    anonymous: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    method: Mapped[str] = mapped_column(String(10), nullable=False)
+    route: Mapped[str] = mapped_column(String(180), nullable=False)
+    summary: Mapped[str] = mapped_column(String(180), nullable=False)
+    status_code: Mapped[int | None] = mapped_column(Integer)
+    latency_ms: Mapped[int | None] = mapped_column(Integer)
+    decisions: Mapped[list] = mapped_column(JSONB, default=list, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), index=True)
+
+
+class AuditSource(Base):
+    __tablename__ = "audit_sources"
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    audit_request_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("audit_requests.id", ondelete="CASCADE"), nullable=False, index=True)
+    source_type: Mapped[str] = mapped_column(String(40), nullable=False)
+    source_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class AuditOperation(Base):
+    __tablename__ = "audit_operations"
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    audit_request_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("audit_requests.id", ondelete="CASCADE"), nullable=False, index=True)
+    provider: Mapped[str] = mapped_column(String(32), nullable=False)
+    operation: Mapped[str] = mapped_column(String(32), nullable=False)
+    model: Mapped[str] = mapped_column(String(120), nullable=False)
+    outcome: Mapped[str] = mapped_column(String(32), nullable=False)
+    provider_status: Mapped[int | None] = mapped_column(Integer)
+    usage_metadata: Mapped[dict] = mapped_column(JSONB, default=dict, nullable=False)
+    cost_estimate_usd: Mapped[float | None] = mapped_column(Numeric(18, 9))
+    estimate_partial: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    pricing_as_of: Mapped[str] = mapped_column(String(10), nullable=False)
+    latency_ms: Mapped[int] = mapped_column(Integer, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), index=True)
+
+
+class DeletionJob(Base):
+    __tablename__ = "deletion_jobs"
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    receipt_hash: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
+    subject_hash: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    firebase_uid: Mapped[str | None] = mapped_column(String(128), index=True)
+    request_id: Mapped[str] = mapped_column(String(80), nullable=False)
+    status: Mapped[str] = mapped_column(String(24), nullable=False)
+    postgres_status: Mapped[str] = mapped_column(String(24), nullable=False)
+    audit_status: Mapped[str] = mapped_column(String(24), nullable=False)
+    firebase_status: Mapped[str] = mapped_column(String(24), nullable=False)
+    browser_status: Mapped[str] = mapped_column(String(24), nullable=False)
+    backup_status: Mapped[str] = mapped_column(String(32), nullable=False)
+    gemini_status: Mapped[str] = mapped_column(String(32), nullable=False)
+    firebase_attempts: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    last_error_type: Mapped[str | None] = mapped_column(String(80))
+    last_attempt_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), index=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+
+
+class DeletionTombstone(Base):
+    __tablename__ = "deletion_tombstones"
+    subject_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
