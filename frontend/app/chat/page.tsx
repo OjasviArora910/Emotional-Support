@@ -4,7 +4,7 @@ import { useSearchParams, useRouter } from 'next/navigation';
 import { Suspense } from 'react';
 import Link from 'next/link';
 import { ArrowUp, Heart, Mic, Square, LogOut, Brain, ShieldCheck } from 'lucide-react';
-import { fetchApi } from '../../lib/api';
+import { fetchApi, newRequestId } from '../../lib/api';
 import { ProtectedRoute } from '../../components/auth/ProtectedRoute';
 import { authClient } from '../../lib/auth';
 import { useAuth } from '../../components/auth/AuthProvider';
@@ -12,6 +12,8 @@ import styles from './chat-controls.module.css';
 
 type Msg = { id?: string; role: 'user' | 'assistant'; content: string; created_at?: string };
 type Conversation = { id: string; title: string; updated_at: string };
+type QuickChatLanguage = 'en' | 'hi' | 'hinglish';
+type QuickChatTurn = { role: 'user' | 'assistant'; content: string };
 type Category = 'user_profile' | 'relationships' | 'life_events' | 'preferences' | 'open_threads';
 type MemorySuggestion = {
   content: string;
@@ -37,6 +39,70 @@ const categoryLabels: Record<Category, string> = {
   preferences: 'Preferences',
   open_threads: 'Open thread',
 };
+const QUICK_CHAT_CONTEXT_MAX_TURNS = 12;
+const QUICK_CHAT_CONTEXT_MAX_CHARS = 6000;
+const QUICK_CHAT_SUMMARY_MAX_CHARS = 2400;
+const QUICK_CHAT_ACTIVE_TOPIC_MAX_CHARS = 1000;
+
+function detectQuickChatLanguagePreference(text: string): QuickChatLanguage | null {
+  const lower = text.toLowerCase();
+  if (
+    /\b(?:reply|respond|answer|speak|talk)(?:\s+to me)?\s+(?:in|using)\s+hinglish\b|\buse\s+hinglish\b|\bhinglish\s+mein\s+(?:reply|jawab|baat|bol)/i.test(text)
+    || /हिंग्लिश\s+में\s+(?:जवाब|बात|बोल)/.test(text)
+  ) return 'hinglish';
+  if (
+    /\b(?:reply|respond|answer|speak|talk)(?:\s+to me)?\s+(?:in|using)\s+hindi\b|\buse\s+hindi\b|\bhindi\s+mein\s+(?:reply|jawab|baat|bol)/i.test(text)
+    || /हिंदी\s+में\s+(?:जवाब|बात|बोल)/.test(text)
+  ) return 'hi';
+  if (
+    /\b(?:reply|respond|answer|speak|talk)(?:\s+to me)?\s+(?:in|using)\s+english\b|\buse\s+english\b|\benglish\s+mein\s+(?:reply|jawab|baat|bol)/i.test(text)
+    || /अंग्रेज़ी\s+में\s+(?:जवाब|बात|बोल)/.test(text)
+    || /अंग्रेजी\s+में\s+(?:जवाब|बात|बोल)/.test(text)
+  ) return 'en';
+  if (lower === 'english') return 'en';
+  if (lower === 'hindi') return 'hi';
+  if (lower === 'hinglish') return 'hinglish';
+  return null;
+}
+
+function boundQuickChatHistory(turns: QuickChatTurn[]): QuickChatTurn[] {
+  const bounded = turns.slice(-QUICK_CHAT_CONTEXT_MAX_TURNS);
+  let totalChars = bounded.reduce((total, turn) => total + turn.content.length, 0);
+  while (bounded.length && totalChars > QUICK_CHAT_CONTEXT_MAX_CHARS) {
+    const removed = bounded.shift();
+    totalChars -= removed?.content.length || 0;
+  }
+  return bounded;
+}
+
+function appendQuickContextSummary(
+  currentSummary: string,
+  archivedTurns: QuickChatTurn[],
+): string {
+  const lines = currentSummary ? currentSummary.split('\n') : [];
+  for (const turn of archivedTurns) {
+    const text = turn.content.replace(/\s+/g, ' ').trim();
+    if (text) {
+      const speaker = turn.role === 'user' ? 'User' : 'Buddy';
+      lines.push(`${speaker}: ${text.slice(0, 130)}`);
+    }
+  }
+  while (lines.join('\n').length > QUICK_CHAT_SUMMARY_MAX_CHARS) lines.shift();
+  return lines.join('\n');
+}
+
+function isQuickChatTopicAnchor(text: string): boolean {
+  return /\b(?:plan|planning|schedule|goal|deadline|study|exam|revision|project|work|relationship|feel|feeling|stressed|worried|talk|drink|break|week|day)\b|[\u0900-\u097f]/i.test(text);
+}
+
+function buildQuickActiveTopic(userText: string, assistantText: string): string {
+  const userExcerpt = userText.replace(/\s+/g, ' ').trim().slice(0, 420);
+  const assistantExcerpt = assistantText.replace(/\s+/g, ' ').trim().slice(0, 520);
+  return `User: ${userExcerpt}\nBuddy: ${assistantExcerpt}`.slice(
+    0,
+    QUICK_CHAT_ACTIVE_TOPIC_MAX_CHARS,
+  );
+}
 
 function ChatInner() {
   const { displayName } = useAuth();
@@ -64,6 +130,13 @@ function ChatInner() {
   const creatingConversation = useRef(false);
   const busyRef = useRef(false);
   const draftRef = useRef('');
+  const quickHistory = useRef<QuickChatTurn[]>([]);
+  const quickArchivedTurnCount = useRef(0);
+  const quickContextSummary = useRef('');
+  const quickActiveTopic = useRef('');
+  const quickLanguagePreference = useRef<QuickChatLanguage | null>(null);
+  const quickContextMode = useRef(mode);
+  const quickContextGeneration = useRef(0);
   const pageTypedCharacter = useRef(false);
   const composerForm = useRef<HTMLFormElement>(null);
   const messageInput = useRef<HTMLInputElement>(null);
@@ -76,6 +149,15 @@ function ChatInner() {
 
   useEffect(() => {
     let active = true;
+    if (quickContextMode.current !== mode) {
+      quickContextMode.current = mode;
+      quickContextGeneration.current += 1;
+      quickHistory.current = [];
+      quickArchivedTurnCount.current = 0;
+      quickContextSummary.current = '';
+      quickActiveTopic.current = '';
+      quickLanguagePreference.current = null;
+    }
     activeConversation.current = requestedConversationId;
     if (mode !== 'account') {
       setConversations([]);
@@ -195,6 +277,14 @@ function ChatInner() {
     const text = draftRef.current.trim();
     if (!text || busyRef.current || !ready) return;
     const restoreFocus = Boolean(composerForm.current?.contains(document.activeElement));
+    const contextGeneration = quickContextGeneration.current;
+    const quickTurns = mode === 'quick' ? boundQuickChatHistory(quickHistory.current) : [];
+    const contextSummary = mode === 'quick' ? quickContextSummary.current : '';
+    const activeTopic = mode === 'quick' ? quickActiveTopic.current : '';
+    if (mode === 'quick') {
+      const requestedLanguage = detectQuickChatLanguagePreference(text);
+      if (requestedLanguage) quickLanguagePreference.current = requestedLanguage;
+    }
     busyRef.current = true;
     setBusy(true);
     let targetConversationId = conversationId;
@@ -225,17 +315,53 @@ function ChatInner() {
         }
         token = session.access_token;
       }
+      const requestId = newRequestId();
       const response = await fetchApi('/chat', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
+          'X-Request-ID': requestId,
           ...(token ? { Authorization: `Bearer ${token}` } : {}),
         },
-        body: JSON.stringify({ mode, message: text, ...(mode === 'account' ? { conversation_id: targetConversationId, request_id: crypto.randomUUID() } : {}) }),
+        body: JSON.stringify({
+          mode,
+          message: text,
+          request_id: requestId,
+          ...(mode === 'account'
+            ? { conversation_id: targetConversationId }
+            : {
+                quick_history: quickTurns,
+              quick_context_summary: contextSummary,
+              quick_active_topic: activeTopic,
+                language_preference: quickLanguagePreference.current,
+              }),
+        }),
       }, 'chat.send');
       const body = await response.json();
       if (!response.ok) throw new Error(body.detail || 'Could not send message.');
       const updatedMessages = [...next, { role: 'assistant' as const, content: body.reply }];
+      if (mode === 'quick' && contextGeneration === quickContextGeneration.current) {
+        const nextTranscript: QuickChatTurn[] = [
+          ...quickHistory.current,
+          { role: 'user', content: text },
+          { role: 'assistant', content: body.reply },
+        ];
+        const nextRecentTurns = boundQuickChatHistory(nextTranscript);
+        const nextArchivedTurnCount = nextTranscript.length - nextRecentTurns.length;
+        const newlyArchived = nextTranscript.slice(
+          quickArchivedTurnCount.current,
+          nextArchivedTurnCount,
+        );
+        quickContextSummary.current = appendQuickContextSummary(
+          quickContextSummary.current,
+          newlyArchived,
+        );
+        quickArchivedTurnCount.current = nextArchivedTurnCount;
+        quickHistory.current = nextTranscript;
+        if (isQuickChatTopicAnchor(text)) {
+          quickActiveTopic.current = buildQuickActiveTopic(text, body.reply);
+        }
+      }
       if (mode !== 'account' || activeConversation.current === targetConversationId) setMessages(updatedMessages);
       if (mode === 'account' && body.conversation) {
         const updatedConversation = body.conversation as Conversation;
@@ -450,6 +576,22 @@ function ChatInner() {
     setSuggestions((current) => current.filter((_, itemIndex) => itemIndex !== index));
   }
 
+  function startNewQuickChat() {
+    quickContextGeneration.current += 1;
+    quickHistory.current = [];
+    quickArchivedTurnCount.current = 0;
+    quickContextSummary.current = '';
+    quickActiveTopic.current = '';
+    quickLanguagePreference.current = null;
+    setMessages([]);
+    setSuggestions([]);
+    setSafety(false);
+    setMemoryNotice('');
+    setPersistenceNotice('');
+    setError('');
+    updateDraft('');
+  }
+
   return (
     <main className="chatShell">
       <aside className="sidebar">
@@ -472,7 +614,19 @@ function ChatInner() {
                 ))}
               </div>
             </>
-          ) : <div className="sideActive">Conversation</div>}
+          ) : (
+            <>
+              <button
+                type="button"
+                className={styles.newConversation}
+                disabled={busy}
+                onClick={startNewQuickChat}
+              >
+                + New Chat
+              </button>
+              <div className="sideActive">Conversation</div>
+            </>
+          )}
           {mode === 'account' && <Link href="/memories"><Brain size={17} /> What Buddy remembers</Link>}
         </div>
         <div className="sideBottom">

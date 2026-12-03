@@ -18,22 +18,40 @@ The same migration creates `deletion_jobs` for retryable deletion progress and `
 
 ## Chat routing audit
 
-`POST /chat` stores routing labels in the existing `audit_requests.decisions` JSON array: `chat_agent_invalid_request`, `chat_agent_quick_chat`, or `chat_agent_signed_in_chat`; `chat_reason_<reason_code>`; and `chat_outcome_<outcome>`. Fixed declines are recorded as `chat_outcome_fixed_decline`, including requests that made no Gemini call. Gemini calls are separate rows in `audit_operations`, so an empty operation result means no shared-client Gemini operation was recorded. Routing labels contain only fixed enum values; they do not contain the message, email, display name, or provider payload. The existing audit row still carries its internal `actor_user_id` for account attribution and deletion cascade.
+`POST /chat` stores fixed routing labels in `audit_requests.decisions`: one `chat_agent_<agent>`, `chat_intent_<intent>`, `chat_reason_<reason>`, and `chat_outcome_<outcome>`, plus `chat_saved_context_required` or `chat_saved_context_not_required`. Fixed declines, clarifications, Quick Chat history guidance, quota rejections, and crisis responses have explicit outcomes. `timing_<stage>_ms=<milliseconds|skipped>` labels record monotonic stage timings. The classifier is limited to one JSON-only Gemini call for ambiguous messages; its result can affect intent/disposition but never agent, account, context permission, or storage. Classifier timeout, invalid JSON/schema, or low confidence becomes a fixed clarification. The classifier call uses the shared Gemini client and daily budget.
 
-Use the response's `X-Request-ID` value (or supply a valid `X-Request-ID` header yourself) to inspect one request in `psql`:
+Each actual shared-client provider call is a row in `audit_operations`, with the provider's actual operation (`generateContent` or `embedContent`), operation outcome, model, latency, whitelisted token counts, and separately estimated cost. A `gemini_budget_rejected_<purpose>` decision is recorded when the daily budget prevents a request; it is not represented as a provider operation because no request was sent. The decisions also include purpose/operation/outcome labels so a `generateContent` row can be related to classification, reply, title, or memory work. Embedding rows are nested inside memory retrieval. Stage times that contain provider calls and their `audit_operations.latency_ms` overlap; do not sum them twice.
+
+The backend terminal `chat_trace` line records request ID, selected agent, intent, reason, final outcome, status, stage timings, provider operations, handler elapsed time, audit persistence time, and total server time before the response is sent. It contains no message text, retrieved content, display name, or email. `fetchApi` uses the caller-supplied request ID for the request header; the chat page uses that same ID in the request body for Saved Chat idempotency. The response echoes it in `X-Request-ID`, the browser diagnostic log reads that response value, and the audit row uses it. All chat computation (including title generation and memory extraction) is synchronous before the handler returns; audit persistence is middleware work after handler completion but before the response is sent. There is no deferred post-response chat work.
+
+Quick Chat sends the current sanitized message plus up to 12 recent user/assistant turns (6,000 characters), a client-generated extractive summary of older turns (2,400 characters), an active-topic/plan excerpt (1,000 characters), and the current session language preference. The complete transcript remains in browser memory for the active page session; it is not read from or written to PostgreSQL, browser storage, learned memories, or raw audit records. Context is PII-checked before routing and generation, and supplied transcript/summary/topic text is untrusted data separate from application policy. The summary is deterministic and client-side, so it makes no additional Gemini call. Quick Chat does not load saved memories or other account context, persist chat messages, or run memory extraction. It may retain the request audit row and actual provider-operation metadata. Signed-in Chat verifies Firebase identity, checks conversation ownership, and loads only that account's selected conversation history (up to 19 prior messages plus the current message), independent of cross-chat memory consent. If automatic memory consent is active, it may retrieve that user's relevant non-sensitive saved memories, eligible past-chat excerpts, and follow-up context. A sanitized profile display name may also be sent when available. Retrieved context is a separate, explicitly untrusted part of the user turn; the application-authored policy remains in `systemInstruction`. Signed-in Chat persists sanitized user/assistant messages in PostgreSQL. With active automatic consent, the pending-extraction worker may submit eligible user-authored messages to the memory extractor; the extractor validates evidence, rechecks consent before writes, and stores only permitted facts. The new message may therefore become a learned memory after its chat reply is persisted, and pending memories are considered before a later answer. Quick Chat never enters this path. Audit metadata is separate from chat storage: either mode may retain a request ID, mode-selected agent, intent/reason/outcome, status/timings, source UUIDs when used, and actual provider operation/usage metadata; the audit does not store raw messages or retrieved content. Account audit attribution may retain the internal user UUID until retention cleanup or account deletion.
+
+The currently configured FastAPI database was previously checked read-only at `0005_memory_followups`; `audit_requests`, `audit_sources`, and `audit_operations` are absent there. Do not expect request lookup to work against that schema until the privacy/audit migration has been applied by an authorized operator. First compare database name/schema from FastAPI's configured connection and SQL Shell without displaying the URL or credentials:
 
 ```sql
-\set request_id 'routing-test-0001'
-SELECT ar.request_id, ar.decisions, ar.status_code,
+SELECT current_database() AS database_name,
+       current_schema() AS current_schema,
+       current_setting('search_path') AS search_path,
+       (SELECT version_num FROM public.alembic_version LIMIT 1) AS alembic_revision,
+       to_regclass('public.audit_requests') AS audit_requests_table,
+       to_regclass('public.audit_operations') AS audit_operations_table;
+```
+
+In the current `0005` schema the audit table columns return `NULL`; this query is read-only and does not apply migrations. Once the audit tables exist, set `request_id` to the browser's `X-Request-ID` and run:
+
+```sql
+\set request_id 'replace-with-browser-request-id'
+SELECT ar.request_id, ar.decisions, ar.status_code, ar.latency_ms,
        ao.provider, ao.operation, ao.model, ao.outcome,
-       ao.provider_status, ao.usage_metadata, ao.cost_estimate_usd
+       ao.provider_status, ao.latency_ms AS operation_latency_ms,
+       ao.usage_metadata, ao.cost_estimate_usd, ao.estimate_partial
 FROM audit_requests AS ar
 LEFT JOIN audit_operations AS ao ON ao.audit_request_id = ar.id
 WHERE ar.request_id = :'request_id'
-ORDER BY ao.created_at;
+ORDER BY ao.created_at NULLS FIRST;
 ```
 
-For a fixed decline, `decisions` should contain the invalid-request agent, its reason, and `chat_outcome_fixed_decline`; the left-joined operation columns will be `NULL`. For a generated reply, the operation rows show the actual provider operations (for example `generateContent` for a reply and possibly another row for title generation).
+For a fixed decline, the decisions contain its agent, intent/reason, fixed outcome, and skipped provider stages; the left-joined operation columns are `NULL`. A successful Saved Chat can have reply, title, memory-extraction, and embedding operations. A classifier call appears as `generateContent` and is identified by its classification timing/purpose decision; failed validation still records the actual provider call if one was sent. Compare `latency_ms` with `total_before_send_ms` in the matching terminal log: the row captures the request through the first audit commit, while the terminal total includes the final audit update as well. Browser `elapsed_ms` also includes the client/network interval.
 
 ## Cost estimates
 
@@ -43,4 +61,4 @@ For a fixed decline, `decisions` should contain the invalid-request agent, its r
 
 The synthetic PostgreSQL tests apply `0007` in a uniquely named temporary schema built from a minimal pre-`0007` user table. They verify actor attribution, anonymous attribution, actual message source UUIDs, missing-cost behavior, and audit cascade during a synthetic deletion. Gemini is mocked.
 
-The configured database remains at `0005_memory_followups`; `0007` has **not** been applied to its public schema, and the optional pgvector extension is unavailable there. Apply the non-vector privacy schema with `alembic upgrade 0007_privacy_audit_deletion`. `alembic upgrade head` still requires pgvector because `0008` merges both branches. The migration runner uses a separate migration-capable role; verify the runtime PostgreSQL role's least-privilege table/index/sequence access independently.
+The last successful read-only check recorded FastAPI at `0005_memory_followups`, with the audit tables absent and pgvector unavailable. A later recheck failed with `OperationalError` before it could report the database name, schema, or revision, so the current state is not reconfirmed. No migration was applied during this work. After confirming FastAPI and SQL Shell point to the same database/schema and obtaining approval, apply the non-vector privacy schema with `alembic upgrade 0007_privacy_audit_deletion`. `alembic upgrade head` still requires pgvector because `0008` merges both branches. The migration runner uses a separate migration-capable role; verify the runtime PostgreSQL role's least-privilege table/index/sequence access independently.

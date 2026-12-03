@@ -16,8 +16,8 @@ export function logClientDiagnostic(operation: string, route: string, status: nu
 export async function fetchApi(path: string, init: RequestInit = {}, operation?: string): Promise<Response> {
   const base = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000';
   const startedAt = performance.now();
-  const requestId = newRequestId();
   const headers = new Headers(init.headers);
+  const requestId = headers.get('X-Request-ID') || newRequestId();
   headers.set('X-Request-ID', requestId);
   const route = routeTemplate(path);
   const method = (init.method || 'GET').toUpperCase();

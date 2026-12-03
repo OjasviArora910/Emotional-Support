@@ -98,7 +98,7 @@ class MemoryAndIsolationTests(unittest.TestCase):
     def test_quick_chat_rechecks_reply_before_returning_it(self):
         from fastapi.testclient import TestClient
         with patch.object(main, "_gemini", new=AsyncMock(return_value="Email me at person@example.com")):
-            response = TestClient(main.app).post("/chat", json={"mode": "quick", "message": "Help"})
+            response = TestClient(main.app).post("/chat", json={"mode": "quick", "message": "Hello"})
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["reply"], main.FALLBACK_REPLY)
 
@@ -273,6 +273,11 @@ class MemoryAndIsolationTests(unittest.TestCase):
         self.assertIn("indirect or broad references", main.SYSTEM)
         self.assertIn("both employment and an academic project", main.SYSTEM)
         self.assertIn("say which detail is missing", main.SYSTEM)
+        self.assertIn("Classify the latest message on its own for scope", main.SYSTEM)
+        self.assertIn("Do not answer standalone factual questions or tutor/teach a subject", main.SYSTEM)
+        self.assertIn("Help only with planning", main.SYSTEM)
+        self.assertIn("Decline the excluded task", main.SYSTEM)
+        self.assertIn("never offer a calculation or manual workaround", main.SYSTEM)
 
     def test_fresh_account_conversation_sends_saved_and_corrected_fact_to_model(self):
         from fastapi.testclient import TestClient
@@ -302,8 +307,7 @@ class MemoryAndIsolationTests(unittest.TestCase):
                      patch.object(main, "process_one_pending_extraction", new=AsyncMock(return_value=([], set(), {"saved": 0}))), \
                      patch.object(main, "retrieve", new=AsyncMock(return_value=[fact])), \
                      patch.object(main, "past_chat_retrieve", return_value=[]), \
-                     patch.object(main, "_gemini", side_effect=model), \
-                     patch.object(main, "extract_and_store", new=AsyncMock(return_value=[])):
+                     patch.object(main, "_gemini", side_effect=model):
                     response = client.post("/chat", headers={"Authorization": "Bearer test-token"}, json={"mode": "account", "message": "What's my dog's name?", "conversation_id": str(conversation.id)})
                 self.assertEqual(response.status_code, 200)
                 self.assertEqual(response.json()["reply"], "Your dog's name is Miso.")
@@ -537,7 +541,7 @@ class MemoryAndIsolationTests(unittest.TestCase):
             async def __aexit__(self, *_): return None
             async def post(self, *_args, **_kwargs): raise httpx.ConnectError("network unavailable")
         with patch.dict(os.environ,{"GEMINI_API_KEY":"test-key"}), patch.object(main.httpx,"AsyncClient",return_value=Client()):
-            response=TestClient(main.app).post("/chat",json={"mode":"quick","message":"Say hello"})
+            response=TestClient(main.app).post("/chat",json={"mode":"quick","message":"Hello"})
         self.assertEqual(response.status_code,502)
         self.assertEqual(response.json()["detail"],"Gemini could not provide a reply. Please try again.")
 

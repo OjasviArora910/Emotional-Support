@@ -5,7 +5,7 @@ from decimal import Decimal
 import time
 import uuid
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from app.db.models import AuditOperation, AuditRequest, AuditSource, User
@@ -28,6 +28,7 @@ _USAGE_FIELDS = (
 class OperationRecord:
     provider: str
     operation: str
+    purpose: str
     model: str
     outcome: str
     provider_status: int | None
@@ -49,6 +50,9 @@ class AuditContext:
     sources: set[tuple[str, str]] = field(default_factory=set)
     decisions: set[str] = field(default_factory=set)
     operations: list[OperationRecord] = field(default_factory=list)
+    stage_timings: dict[str, int | str] = field(default_factory=dict)
+    final_outcome: str | None = None
+    started_at_monotonic: float = field(default_factory=time.monotonic)
 
 
 def begin_request(request_id: str, method: str) -> tuple[AuditContext, Token]:
@@ -76,6 +80,66 @@ def add_decision(decision: str) -> None:
     context = _AUDIT_CONTEXT.get()
     if context is not None:
         context.decisions.add(decision[:80])
+
+
+def set_final_outcome(outcome: str) -> None:
+    context = _AUDIT_CONTEXT.get()
+    if context is not None:
+        context.final_outcome = outcome[:48]
+        context.decisions.add(f"chat_outcome_{outcome}"[:80])
+
+
+def record_budget_rejection(purpose: str) -> None:
+    add_decision(f"gemini_budget_rejected_{purpose}")
+
+
+CHAT_STAGES = (
+    "authentication_validation",
+    "routing",
+    "classification",
+    "conversation_history",
+    "memory_retrieval",
+    "reply_generation",
+    "output_validation",
+    "chat_persistence",
+    "title_generation",
+    "title_persistence",
+    "memory_extraction_retry",
+    "memory_extraction_post",
+    "embedding",
+    "audit_persistence",
+)
+
+
+def initialize_chat_timings() -> None:
+    context = _AUDIT_CONTEXT.get()
+    if context is not None:
+        context.stage_timings.update({stage: "skipped" for stage in CHAT_STAGES})
+
+
+def record_stage_timing(stage: str, duration_ms: int | str) -> None:
+    context = _AUDIT_CONTEXT.get()
+    if context is not None and stage in CHAT_STAGES:
+        context.stage_timings[stage] = max(0, duration_ms) if isinstance(duration_ms, int) else duration_ms
+
+
+def operation_summaries() -> list[str]:
+    context = _AUDIT_CONTEXT.get()
+    if context is None:
+        return []
+    return [
+        f"{operation.purpose}:{operation.operation}:{operation.outcome}:{operation.latency_ms}ms"
+        for operation in context.operations
+    ]
+
+
+def _decision_labels(context: AuditContext) -> list[str]:
+    labels = set(context.decisions)
+    labels.update(
+        f"timing_{stage}_ms={duration}"
+        for stage, duration in context.stage_timings.items()
+    )
+    return sorted(label[:80] for label in labels)
 
 
 def _token_count(usage: dict, key: str) -> int | None:
@@ -108,6 +172,7 @@ def record_gemini_operation(
     provider_status: int | None,
     usage: dict | None,
     latency_ms: int,
+    purpose: str = "unspecified",
 ) -> None:
     context = _AUDIT_CONTEXT.get()
     if context is None:
@@ -120,6 +185,7 @@ def record_gemini_operation(
     context.operations.append(OperationRecord(
         provider="gemini",
         operation=operation,
+        purpose=purpose[:24],
         model=model[:120],
         outcome=outcome[:32],
         provider_status=provider_status,
@@ -128,12 +194,18 @@ def record_gemini_operation(
         estimate_partial=partial,
         latency_ms=max(0, latency_ms),
     ))
+    context.decisions.add(f"gemini_{purpose[:16]}_{operation}_{outcome}"[:80])
+    if purpose == "embedding":
+        previous = context.stage_timings.get("embedding", 0)
+        previous_ms = previous if isinstance(previous, int) else 0
+        context.stage_timings["embedding"] = previous_ms + max(0, latency_ms)
 
 
 def persist_request(context: AuditContext, engine=None) -> bool:
     """Persist only route metadata, UUID sources and whitelisted usage counters."""
     route = context.route[:180]
     summary = sanitize_audit_summary(f"{context.method} {route}")
+    persistence_started = time.monotonic()
     with Session(engine or make_engine()) as db:
         if context.actor_user_id is not None and db.scalar(
             select(User.id).where(User.id == context.actor_user_id)
@@ -149,7 +221,7 @@ def persist_request(context: AuditContext, engine=None) -> bool:
             summary=summary,
             status_code=context.status_code,
             latency_ms=context.latency_ms,
-            decisions=sorted(context.decisions),
+            decisions=_decision_labels(context),
         )
         db.add(request)
         db.flush()
@@ -173,6 +245,22 @@ def persist_request(context: AuditContext, engine=None) -> bool:
             )
             for op in context.operations
         ])
+        db.flush()
+        db.commit()
+        context.stage_timings["audit_persistence"] = max(
+            0, int((time.monotonic() - persistence_started) * 1000)
+        )
+        context.latency_ms = max(
+            0, int((time.monotonic() - context.started_at_monotonic) * 1000)
+        )
+        db.execute(
+            update(AuditRequest)
+            .where(AuditRequest.id == context.audit_id)
+            .values(
+                latency_ms=context.latency_ms,
+                decisions=_decision_labels(context),
+            )
+        )
         db.commit()
     return True
 

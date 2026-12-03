@@ -120,6 +120,7 @@ class DailyProviderCallLimitTests(unittest.TestCase):
 
     def test_one_saved_chat_reserves_for_reply_and_title(self):
         calls = []
+        persisted = {}
         user = User(id=uuid.uuid4(), firebase_uid="verified-user", display_name="Buddy user")
         now = main.datetime.now(main.timezone.utc)
         conversation = SimpleNamespace(
@@ -148,7 +149,7 @@ class DailyProviderCallLimitTests(unittest.TestCase):
                  patch.object(main, "_owned", return_value=conversation), \
                  patch.object(main, "_memory_enabled", return_value=False), \
                  patch.object(main, "lock_active_user"), \
-                 patch.object(main, "persist_request"):
+                 patch.object(main, "persist_request", side_effect=lambda context: persisted.update(context=context)):
                 response = client.post(
                     "/chat",
                     json={
@@ -160,6 +161,15 @@ class DailyProviderCallLimitTests(unittest.TestCase):
                 self.assertEqual(response.status_code, 200)
                 self.assertEqual(response.json()["reply"], "A supportive reply.")
                 self.assertEqual(len(calls), 2)
+                self.assertEqual(
+                    [operation.purpose for operation in persisted["context"].operations],
+                    ["chat", "title"],
+                )
+                self.assertTrue(all(
+                    operation.operation == "generateContent"
+                    for operation in persisted["context"].operations
+                ))
+                self.assertIn("chat_outcome_reply_returned", persisted["context"].decisions)
 
                 with self.assertRaises(gemini_client.GeminiDailyCallLimitExceeded):
                     asyncio.run(gemini_client.post_json(
@@ -188,7 +198,7 @@ class DailyProviderCallLimitTests(unittest.TestCase):
                     json={"mode": "quick", "message": "Can you do my calculus homework?"},
                 )
                 self.assertEqual(response.status_code, 200)
-                self.assertIn("can't complete homework", response.json()["reply"])
+                self.assertIn("homework", response.json()["reply"].lower())
                 self.assertEqual(calls, [])
 
                 asyncio.run(gemini_client.post_json(
@@ -221,8 +231,9 @@ class DailyProviderCallLimitTests(unittest.TestCase):
             self.assertEqual(len(calls), 1)
             self.assertEqual(
                 [operation.outcome for operation in audit_context.operations],
-                ["success", "daily_limit_exceeded"],
+                ["success"],
             )
+            self.assertIn("gemini_budget_rejected_chat", audit_context.decisions)
             for operation in audit_context.operations:
                 self.assertEqual(operation.usage_metadata, {})
                 self.assertIsNone(operation.cost_estimate_usd)

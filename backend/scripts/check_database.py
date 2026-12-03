@@ -15,10 +15,15 @@ engine = create_engine(url, connect_args={"connect_timeout": 5})
 try:
     with engine.connect() as conn:
         database = conn.execute(text("select current_database()")).scalar()
-        print(f"Connection successful; current database: {database}")
+        schema = conn.execute(text("select current_schema()")).scalar()
+        search_path = conn.execute(text("select current_setting('search_path')")).scalar()
+        print(f"Connection successful; current database: {database}; schema: {schema}; search_path: {search_path}")
         revision = conn.execute(text("select to_regclass('public.alembic_version')")).scalar()
         current = conn.execute(text("select version_num from alembic_version")).scalar() if revision else "not migrated"
         print(f"Alembic revision: {current}")
+        audit_request_table = conn.execute(text("select to_regclass('public.audit_requests')")).scalar()
+        audit_operation_table = conn.execute(text("select to_regclass('public.audit_operations')")).scalar()
+        print(f"Audit tables present: requests={audit_request_table is not None}, operations={audit_operation_table is not None}")
         vector = conn.execute(text("select exists(select 1 from pg_available_extensions where name='vector')")).scalar()
         print(f"pgvector server extension files available: {bool(vector)}")
         required = {"users", "conversations", "messages", "user_preferences", "memories", "memory_consents", "memory_events"}

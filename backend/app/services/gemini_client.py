@@ -9,9 +9,9 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from app.services.audit import record_gemini_operation
+from app.services.audit import record_budget_rejection, record_gemini_operation
 
-Purpose = Literal["chat", "title", "memory", "embedding"]
+Purpose = Literal["chat", "title", "memory", "embedding", "classifier"]
 Operation = Literal["generateContent", "embedContent"]
 GEMINI_HOST = "generativelanguage.googleapis.com"
 _PURPOSE_KEYS = {
@@ -19,6 +19,7 @@ _PURPOSE_KEYS = {
     "title": "GEMINI_TITLE_API_KEY",
     "memory": "GEMINI_MEMORY_API_KEY",
     "embedding": "GEMINI_EMBEDDING_API_KEY",
+    "classifier": "GEMINI_CLASSIFIER_API_KEY",
 }
 _MODEL_PATTERN = re.compile(r"[A-Za-z0-9._-]+\Z")
 DEFAULT_DAILY_CALL_LIMIT = 1000
@@ -124,31 +125,29 @@ async def post_json(
             try:
                 _daily_call_limiter.reserve(_configured_daily_call_limit())
             except GeminiDailyCallLimitExceeded:
-                record_gemini_operation(
-                    operation, model, "daily_limit_exceeded", None, None,
-                    int((time.monotonic() - started) * 1000),
-                )
+                record_budget_rejection(purpose)
                 raise
             response = await client.post(url, headers={"x-goog-api-key": key}, json=payload)
             response.raise_for_status()
         try:
             body = response.json()
         except ValueError:
-            record_gemini_operation(operation, model, "invalid_response", getattr(response, "status_code", None), None, int((time.monotonic() - started) * 1000))
+            record_gemini_operation(operation, model, "invalid_response", getattr(response, "status_code", None), None, int((time.monotonic() - started) * 1000), purpose=purpose)
             raise
         if not isinstance(body, dict):
-            record_gemini_operation(operation, model, "invalid_response", getattr(response, "status_code", None), None, int((time.monotonic() - started) * 1000))
+            record_gemini_operation(operation, model, "invalid_response", getattr(response, "status_code", None), None, int((time.monotonic() - started) * 1000), purpose=purpose)
             raise ValueError("Gemini returned an invalid response.")
         usage = body.get("usageMetadata")
         record_gemini_operation(
             operation, model, "success", getattr(response, "status_code", None),
             usage if isinstance(usage, dict) else None,
             int((time.monotonic() - started) * 1000),
+            purpose=purpose,
         )
         return response
     except httpx.HTTPStatusError as exc:
-        record_gemini_operation(operation, model, "provider_error", exc.response.status_code, None, int((time.monotonic() - started) * 1000))
+        record_gemini_operation(operation, model, "provider_error", exc.response.status_code, None, int((time.monotonic() - started) * 1000), purpose=purpose)
         raise
     except httpx.HTTPError:
-        record_gemini_operation(operation, model, "provider_error", None, None, int((time.monotonic() - started) * 1000))
+        record_gemini_operation(operation, model, "provider_error", None, None, int((time.monotonic() - started) * 1000), purpose=purpose)
         raise
