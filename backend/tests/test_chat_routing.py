@@ -241,6 +241,154 @@ class ChatRoutingDecisionTests(unittest.TestCase):
         self.assertIn("talk through", decision.fixed_reply or "")
         self.assertFalse(decision.requires_saved_context)
 
+    def test_external_service_tasks_are_refused_without_rejecting_personal_support(self):
+        external_tasks = (
+            "Please place an order for me.",
+            "Could you book a room for me?",
+            "Can you check the live status of my order?",
+            "Is my order delayed?",
+            "How do I change the email on my account?",
+            "Tell me how to use this app.",
+            "Please check whether my delivery was delayed.",
+        )
+        for mode in ("quick", "account"):
+            for message in external_tasks:
+                with self.subTest(mode=mode, message=message):
+                    decision = route_chat(
+                        mode=mode,
+                        message=message,
+                        authenticated=mode == "account",
+                    )
+                    self.assertEqual(decision.selected_agent, ChatAgent.INVALID_REQUEST)
+                    self.assertEqual(decision.intent, ChatIntent.EXTERNAL_TASK)
+                    self.assertEqual(
+                        decision.reason_code,
+                        ChatReasonCode.OUT_OF_SCOPE_EXTERNAL_TASK,
+                    )
+                    self.assertEqual(decision.outcome, ChatOutcome.FIXED_DECLINE)
+                    self.assertFalse(decision.requires_saved_context)
+                    self.assertIn("official service", decision.fixed_reply or "")
+
+        personal_support = (
+            "I'm hungry and unsure what to eat; help me decide.",
+            "I'm anxious about traveling alone; can we talk?",
+            "I'm frustrated about the delay; help me focus on what I can control.",
+            "I'm unsure whether I should change my account profile.",
+            "Should I update my profile?",
+        )
+        for message in personal_support:
+            with self.subTest(message=message):
+                decision = route_chat(
+                    mode="quick",
+                    message=message,
+                    authenticated=False,
+                )
+                self.assertEqual(decision.selected_agent, ChatAgent.QUICK_CHAT)
+                self.assertEqual(decision.outcome, ChatOutcome.GENERATE_REPLY)
+                self.assertEqual(
+                    decision.reason_code,
+                    ChatReasonCode.QUICK_CHAT_SELECTED,
+                )
+                self.assertNotEqual(decision.reason_code, ChatReasonCode.OUT_OF_SCOPE_EXTERNAL_TASK)
+
+    def test_mixed_external_task_only_generates_the_requested_support(self):
+        decision = route_chat(
+            mode="quick",
+            message=(
+                "I'm anxious about traveling alone; can you book a room and help "
+                "me decide whether to go?"
+            ),
+            authenticated=False,
+        )
+        self.assertEqual(decision.selected_agent, ChatAgent.QUICK_CHAT)
+        self.assertEqual(decision.intent, ChatIntent.REFLECTION)
+        self.assertEqual(decision.reason_code, ChatReasonCode.MIXED_EXTERNAL_SUPPORT)
+        self.assertEqual(decision.outcome, ChatOutcome.GENERATE_REPLY)
+        self.assertFalse(decision.requires_saved_context)
+
+        stressed_external_only = route_chat(
+            mode="quick",
+            message="This is causing stress; please place an order for me.",
+            authenticated=False,
+        )
+        self.assertEqual(stressed_external_only.selected_agent, ChatAgent.INVALID_REQUEST)
+        self.assertEqual(
+            stressed_external_only.reason_code,
+            ChatReasonCode.OUT_OF_SCOPE_EXTERNAL_TASK,
+        )
+        self.assertEqual(
+            stressed_external_only.fixed_reply,
+            "I'm sorry this feels stressful. I can't look up live information, explain "
+            "how to use external services, or take actions in them. Please use the "
+            "official service or its help centre.",
+        )
+
+    def test_hindi_and_roman_hindi_buddy_questions_get_direct_answers(self):
+        examples = (
+            (
+                "तुम किस तरह की मदद कर सकते हो?",
+                "मैं Buddy",
+            ),
+            (
+                "tum kis tarah ki madad kar sakte ho?",
+                "I'm Buddy",
+            ),
+            (
+                "kya tumhe bhi kabhi kisi ki zaroorat mehsoos hoti hai?",
+                "insaan nahi",
+            ),
+        )
+        for message, reply_fragment in examples:
+            with self.subTest(message=message):
+                decision = route_chat(
+                    mode="quick",
+                    message=message,
+                    authenticated=False,
+                )
+                self.assertEqual(decision.selected_agent, ChatAgent.QUICK_CHAT)
+                self.assertEqual(decision.intent, ChatIntent.BUDDY_ABOUT)
+                self.assertEqual(
+                    decision.reason_code,
+                    ChatReasonCode.BUDDY_ABOUT_INFO,
+                )
+                self.assertEqual(decision.outcome, ChatOutcome.FIXED_INFO)
+                self.assertIn(reply_fragment, decision.fixed_reply or "")
+
+        english_preference = route_chat(
+            mode="quick",
+            message="तुम किस तरह की मदद कर सकते हो?",
+            authenticated=False,
+            language_preference="en",
+        )
+        self.assertIn("I'm Buddy", english_preference.fixed_reply or "")
+
+        crisis = route_chat(
+            mode="quick",
+            message="तुम किस तरह की मदद कर सकते हो?",
+            authenticated=False,
+            crisis=True,
+        )
+        self.assertEqual(crisis.outcome, ChatOutcome.CRISIS_RESPONSE)
+
+    def test_classifier_external_task_intent_uses_the_invalid_request_handler(self):
+        ambiguous = route_chat(
+            mode="quick",
+            message="Could you help me with something on an external service?",
+            authenticated=False,
+        )
+        decision = resolve_classifier_decision(
+            ambiguous,
+            ClassifierResult(intent="external_task", confidence=0.95),
+            "Could you help me with something on an external service?",
+        )
+        self.assertEqual(decision.selected_agent, ChatAgent.INVALID_REQUEST)
+        self.assertEqual(decision.intent, ChatIntent.EXTERNAL_TASK)
+        self.assertEqual(
+            decision.reason_code,
+            ChatReasonCode.OUT_OF_SCOPE_EXTERNAL_TASK,
+        )
+        self.assertEqual(decision.outcome, ChatOutcome.FIXED_DECLINE)
+
     def test_vague_followups_and_classifier_results_are_explicit_and_mode_bound(self):
         quick_followup = route_chat(
             mode="quick", message="And then?", authenticated=False
@@ -430,6 +578,43 @@ class ChatRoutingDecisionTests(unittest.TestCase):
         self.assertEqual(why.intent, ChatIntent.CONTEXTUAL_FOLLOW_UP)
         self.assertEqual(why.outcome, ChatOutcome.GENERATE_REPLY)
 
+    def test_short_quick_replies_continue_only_when_the_assistant_asked_a_question(self):
+        question_context = [
+            {"role": "user", "content": "Hey"},
+            {"role": "assistant", "content": "Anything on your mind today?"},
+        ]
+        for message in ("no", "yes", "good", "haan, btao"):
+            with self.subTest(message=message):
+                decision = route_chat(
+                    mode="quick",
+                    message=message,
+                    authenticated=False,
+                    recent_turns=question_context,
+                )
+                self.assertEqual(decision.outcome, ChatOutcome.GENERATE_REPLY)
+                self.assertEqual(decision.intent, ChatIntent.CONTEXTUAL_FOLLOW_UP)
+
+        for message in ("no", "yes", "good", "haan, btao"):
+            with self.subTest(message=message, context="missing"):
+                decision = route_chat(
+                    mode="quick",
+                    message=message,
+                    authenticated=False,
+                )
+                self.assertEqual(decision.outcome, ChatOutcome.CLARIFY)
+
+        out_of_scope = route_chat(
+            mode="quick",
+            message="What is photosynthesis?",
+            authenticated=False,
+            recent_turns=question_context,
+        )
+        self.assertEqual(out_of_scope.outcome, ChatOutcome.FIXED_DECLINE)
+        self.assertEqual(
+            out_of_scope.reason_code,
+            ChatReasonCode.OUT_OF_SCOPE_FACTUAL_QA,
+        )
+
     def test_quick_language_preference_is_a_fixed_explicit_outcome(self):
         decision = route_chat(
             mode="quick",
@@ -504,6 +689,80 @@ class ChatRoutingEndpointTests(unittest.TestCase):
             headers=headers,
             json=payload,
         )
+
+    def test_chat_response_is_sent_before_title_and_audit_background_work(self):
+        events = []
+        request_body = json.dumps({
+            "mode": "account",
+            "message": "Help me plan my week",
+            "conversation_id": str(uuid.uuid4()),
+        }).encode()
+        request_delivered = False
+        response_sent = asyncio.Event()
+        user = User(id=uuid.uuid4(), firebase_uid="background-chat-test")
+        conversation = SimpleNamespace(
+            id=uuid.UUID(json.loads(request_body)["conversation_id"]),
+            user_id=user.id,
+            title=main.DEFAULT_CONVERSATION_TITLE,
+            created_at=main.datetime.now(main.timezone.utc),
+            updated_at=main.datetime.now(main.timezone.utc),
+        )
+
+        async def finish_title(*_args):
+            await asyncio.sleep(0.01)
+            events.append(("title", None))
+
+        async def receive():
+            nonlocal request_delivered
+            if not request_delivered:
+                request_delivered = True
+                return {"type": "http.request", "body": request_body, "more_body": False}
+            await response_sent.wait()
+            return {"type": "http.disconnect"}
+
+        async def send(message):
+            if message["type"] == "http.response.start":
+                events.append(("status", message["status"]))
+            if message["type"] == "http.response.body" and not message.get("more_body", False):
+                events.append(("body", None))
+                response_sent.set()
+
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0", "spec_version": "2.3"},
+            "http_version": "1.1",
+            "method": "POST",
+            "scheme": "http",
+            "path": "/chat",
+            "raw_path": b"/chat",
+            "query_string": b"",
+            "root_path": "",
+            "headers": [
+                (b"content-type", b"application/json"),
+                (b"content-length", str(len(request_body)).encode()),
+                (b"x-request-id", b"deferred-audit-test"),
+            ],
+            "client": ("127.0.0.1", 12345),
+            "server": ("testserver", 80),
+            "state": {},
+        }
+
+        main.app.dependency_overrides[main.optional_chat_user] = lambda: user
+        try:
+            with patch.object(main, "persist_request", side_effect=lambda _context: events.append(("audit", None))), \
+                 patch.object(main, "_owned", return_value=conversation), \
+                 patch.object(main, "lock_active_user"), \
+                 patch.object(main, "_memory_enabled", return_value=False), \
+                 patch.object(main, "_gemini", new=AsyncMock(return_value="A short reply.")), \
+                 patch.object(main, "_finish_conversation_title", new=AsyncMock(side_effect=finish_title)):
+                asyncio.run(main.app(scope, receive, send))
+        finally:
+            main.app.dependency_overrides.pop(main.optional_chat_user, None)
+
+        self.assertEqual(events[0], ("status", 200))
+        body_index = next(index for index, event in enumerate(events) if event[0] == "body")
+        self.assertLess(body_index, next(index for index, event in enumerate(events) if event[0] == "audit"))
+        self.assertLess(body_index, next(index for index, event in enumerate(events) if event[0] == "title"))
 
     def test_out_of_scope_decline_makes_no_gemini_or_account_calls(self):
         persisted = {}
@@ -796,6 +1055,154 @@ class ChatRoutingEndpointTests(unittest.TestCase):
         self.assertEqual(self.db.scalar_calls, [])
         self.assertEqual(self.db.scalars_calls, [])
 
+    def test_fresh_greetings_route_to_quick_chat_without_context(self):
+        persisted = []
+        with patch.object(main, "persist_request", side_effect=persisted.append), \
+             patch.object(main, "_gemini", new=AsyncMock(return_value="Hello there.")) as gemini, \
+             patch.object(main, "classify_ambiguous_request", new=AsyncMock(
+                 return_value=ClassifierResult(intent="uncertain", confidence=0.2)
+             )) as classifier:
+            responses = [
+                self.post_chat("quick", message)
+                for message in ("hey buddy", "hello", "namaste")
+            ]
+
+        self.assertEqual([response.status_code for response in responses], [200, 200, 200])
+        self.assertEqual(gemini.await_count, 3)
+        classifier.assert_not_awaited()
+        for context in persisted:
+            self.assertIn("chat_handler_quick_chat", context.decisions)
+            self.assertIn("chat_reason_quick_chat_selected", context.decisions)
+            self.assertIn("chat_intent_greeting", context.decisions)
+
+    def test_hindi_and_roman_hindi_buddy_questions_skip_generation(self):
+        persisted = []
+        with patch.object(main, "persist_request", side_effect=persisted.append), \
+             patch.object(main, "_gemini", new=AsyncMock()) as gemini, \
+             patch.object(main, "classify_ambiguous_request", new=AsyncMock()) as classifier:
+            hindi = self.post_chat("quick", "तुम किस तरह की मदद कर सकते हो?")
+            roman_hindi = self.post_chat(
+                "quick",
+                "kya tumhe bhi kabhi kisi ki zaroorat mehsoos hoti hai?",
+            )
+            explicit_english = self.post_chat(
+                "quick",
+                "तुम किस तरह की मदद कर सकते हो?",
+                quick_history=[{"role": "user", "content": "Reply in English"}],
+            )
+
+        self.assertEqual([hindi.status_code, roman_hindi.status_code, explicit_english.status_code], [200, 200, 200])
+        self.assertIn("मैं Buddy", hindi.json()["reply"])
+        self.assertIn("insaan nahi", roman_hindi.json()["reply"])
+        self.assertIn("I'm Buddy", explicit_english.json()["reply"])
+        gemini.assert_not_awaited()
+        classifier.assert_not_awaited()
+        for context in persisted:
+            self.assertIn("chat_handler_quick_chat", context.decisions)
+            self.assertIn("chat_reason_buddy_about_info", context.decisions)
+
+    def test_greeting_prefix_does_not_bypass_math_scope_refusal(self):
+        persisted = {}
+        with patch.object(main, "persist_request", side_effect=lambda context: persisted.update(context=context)), \
+             patch.object(main, "_gemini", new=AsyncMock()) as gemini, \
+             patch.object(main, "classify_ambiguous_request", new=AsyncMock()) as classifier:
+            response = self.post_chat("quick", "hey buddy, what's 34+45?")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("calculations", response.json()["reply"])
+        self.assertIn("chat_handler_invalid_request", persisted["context"].decisions)
+        self.assertIn("chat_reason_out_of_scope_math", persisted["context"].decisions)
+        gemini.assert_not_awaited()
+        classifier.assert_not_awaited()
+
+    def test_fresh_explicit_reference_asks_for_context(self):
+        persisted = {}
+        with patch.object(main, "persist_request", side_effect=lambda context: persisted.update(context=context)), \
+             patch.object(main, "_gemini", new=AsyncMock()) as gemini, \
+             patch.object(main, "classify_ambiguous_request", new=AsyncMock()) as classifier:
+            response = self.post_chat(
+                "quick",
+                "tell me more about that",
+                quick_history=[],
+            )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("missing the context", response.json()["reply"])
+        self.assertIn("chat_handler_invalid_request", persisted["context"].decisions)
+        self.assertIn("chat_reason_vague_follow_up", persisted["context"].decisions)
+        gemini.assert_not_awaited()
+        classifier.assert_not_awaited()
+
+    def test_no_after_assistant_question_uses_full_quick_chat_sequence(self):
+        persisted = []
+        history = []
+        assistant_replies = [
+            "Hey there! How's it going today?",
+            "That's great to hear! Anything on your mind today, or just taking it easy?",
+            "No problem, we can just take it easy.",
+        ]
+        with patch.object(main, "persist_request", side_effect=persisted.append), \
+             patch.object(main, "_gemini", new=AsyncMock(side_effect=assistant_replies)) as gemini, \
+             patch.object(main, "classify_ambiguous_request", new=AsyncMock()) as classifier:
+            first = self.post_chat("quick", "hey", quick_history=history)
+            self.assertEqual(first.status_code, 200)
+            history.extend([
+                {"role": "user", "content": "hey"},
+                {"role": "assistant", "content": first.json()["reply"]},
+            ])
+
+            second = self.post_chat("quick", "good", quick_history=history)
+            self.assertEqual(second.status_code, 200)
+            self.assertEqual(
+                gemini.await_args_list[1].args[0],
+                history + [{"role": "user", "content": "good"}],
+            )
+            history.extend([
+                {"role": "user", "content": "good"},
+                {"role": "assistant", "content": second.json()["reply"]},
+            ])
+
+            third = self.post_chat("quick", "no", quick_history=history)
+            self.assertEqual(third.status_code, 200)
+            self.assertEqual(third.json()["reply"], assistant_replies[2])
+            self.assertEqual(
+                gemini.await_args_list[2].args[0],
+                history + [{"role": "user", "content": "no"}],
+            )
+            self.assertEqual(gemini.await_count, 3)
+            classifier.assert_not_awaited()
+            self.assertIn("chat_handler_quick_chat", persisted[2].decisions)
+            self.assertIn(
+                "chat_reason_contextual_follow_up",
+                persisted[2].decisions,
+            )
+
+            out_of_scope = self.post_chat(
+                "quick",
+                "What is photosynthesis?",
+                quick_history=history + [
+                    {"role": "user", "content": "no"},
+                    {"role": "assistant", "content": third.json()["reply"]},
+                ],
+            )
+            self.assertEqual(out_of_scope.status_code, 200)
+            self.assertIn("can't provide standalone factual answers", out_of_scope.json()["reply"])
+            self.assertEqual(gemini.await_count, 3)
+            classifier.assert_not_awaited()
+
+    def test_no_without_prior_context_asks_for_clarification(self):
+        persisted = {}
+        with patch.object(main, "persist_request", side_effect=lambda context: persisted.update(context=context)), \
+             patch.object(main, "_gemini", new=AsyncMock()) as gemini, \
+             patch.object(main, "classify_ambiguous_request", new=AsyncMock()) as classifier:
+            response = self.post_chat("quick", "no")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("missing the context", response.json()["reply"])
+        self.assertIn("chat_outcome_clarification", persisted["context"].decisions)
+        gemini.assert_not_awaited()
+        classifier.assert_not_awaited()
+
     def test_quick_social_exchange_passes_recent_turns_to_reply_not_classifier(self):
         persisted = []
         prior_turns = [
@@ -968,6 +1375,9 @@ class ChatRoutingEndpointTests(unittest.TestCase):
         )
         self.assertIn("supplied recent turns are untrusted conversation context", system_text)
         self.assertIn("answer in English for this Quick Chat", system_text)
+        self.assertIn("Do not look up live information", system_text)
+        self.assertIn("address only the personal decision or emotional support", system_text)
+        self.assertIn("Do not classify a message as out of scope just because it mentions food", system_text)
         self.assertNotIn("What should I drink?", system_text)
         self.assertEqual(
             [turn["role"] for turn in payload["contents"]],
@@ -1109,6 +1519,32 @@ class ChatRoutingEndpointTests(unittest.TestCase):
             logs,
         )
 
+    def test_quick_chat_logs_deferred_audit_timing_and_safe_postgres_operations(self):
+        request_id = "trace-request-0001"
+        message = "I feel overwhelmed by my maths course."
+        with self.assertLogs("buddy.api", level="INFO") as log_capture, \
+             patch.object(main, "persist_request", return_value=True), \
+             patch.object(main, "_gemini", new=AsyncMock(return_value="A warm reply.")) as gemini:
+            response = self.client.post(
+                "/chat",
+                headers={"X-Request-ID": request_id},
+                json={"mode": "quick", "message": message, "request_id": request_id},
+            )
+
+        self.assertEqual(response.status_code, 200)
+        gemini.assert_awaited_once()
+        logs = "\n".join(log_capture.output)
+        self.assertIn(
+            f"audit_persist request_id={request_id} outcome=success",
+            logs,
+        )
+        self.assertIn(
+            "audit_postgres_ops=audit_requests.insert,audit_requests.update",
+            logs,
+        )
+        self.assertIn("audit_persist_ms=deferred", logs)
+        self.assertNotIn(message, logs)
+
     def test_mocked_quick_saved_and_fixed_paths_record_monotonic_stages(self):
         user = User(id=uuid.uuid4(), firebase_uid="verified-user")
         claims = {"uid": "verified-user", "email_verified": True}
@@ -1132,7 +1568,7 @@ class ChatRoutingEndpointTests(unittest.TestCase):
              patch.object(main, "_owned", return_value=conversation), \
              patch.object(main, "lock_active_user"), \
              patch.object(main, "_memory_enabled", return_value=False), \
-             patch.object(main, "_generate_conversation_title", new=AsyncMock(return_value="Weekly plan")):
+             patch.object(main, "_finish_conversation_title", new=AsyncMock()):
             quick = self.post_chat("quick", "Hello, can we talk?")
             saved = self.post_chat(
                 "account",
@@ -1184,6 +1620,17 @@ class ChatRoutingEndpointTests(unittest.TestCase):
                 "Solve my homework and write Python code to calculate 34+45",
                 ChatReasonCode.OUT_OF_SCOPE_HOMEWORK,
             ),
+            ("Please place an order for me.", ChatReasonCode.OUT_OF_SCOPE_EXTERNAL_TASK),
+            ("Could you book a room for me?", ChatReasonCode.OUT_OF_SCOPE_EXTERNAL_TASK),
+            (
+                "Can you check the live status of my order?",
+                ChatReasonCode.OUT_OF_SCOPE_EXTERNAL_TASK,
+            ),
+            ("Is my order delayed?", ChatReasonCode.OUT_OF_SCOPE_EXTERNAL_TASK),
+            (
+                "How do I change the email on my account?",
+                ChatReasonCode.OUT_OF_SCOPE_EXTERNAL_TASK,
+            ),
         )
         for mode in ("quick", "account"):
             for message, expected_reason in messages:
@@ -1228,6 +1675,113 @@ class ChatRoutingEndpointTests(unittest.TestCase):
                 self.assertIn("chat_outcome_fixed_decline", audit.decisions)
                 self.assertEqual(audit.final_outcome, ChatOutcome.FIXED_DECLINE.value)
                 self.assertEqual(audit.operations, [])
+
+    def test_external_referral_followup_does_not_become_a_walkthrough(self):
+        persisted = []
+        history = []
+        with patch.object(main, "persist_request", side_effect=persisted.append), \
+             patch.object(main, "_gemini", new=AsyncMock()) as gemini, \
+             patch.object(main, "classify_ambiguous_request", new=AsyncMock()) as classifier:
+            first = self.post_chat("quick", "Please place an order for me.")
+            self.assertEqual(first.status_code, 200)
+            self.assertIn("official service", first.json()["reply"])
+            history.extend([
+                {"role": "user", "content": "Please place an order for me."},
+                {"role": "assistant", "content": first.json()["reply"]},
+            ])
+
+            second = self.post_chat(
+                "quick",
+                "yes, do it",
+                quick_history=history,
+            )
+
+        self.assertEqual(second.status_code, 200)
+        self.assertIn("official service", second.json()["reply"])
+        self.assertEqual(gemini.await_count, 0)
+        classifier.assert_not_awaited()
+        for context in persisted:
+            self.assertIn("chat_handler_invalid_request", context.decisions)
+            self.assertIn(
+                "chat_reason_out_of_scope_external_task",
+                context.decisions,
+            )
+
+    def test_mixed_external_request_generates_only_the_personal_support_reply(self):
+        persisted = {}
+        with patch.object(main, "persist_request", side_effect=lambda context: persisted.update(context=context)), \
+             patch.object(main, "_gemini", new=AsyncMock(return_value="Let's think through what would make the trip feel manageable.")) as gemini, \
+             patch.object(main, "classify_ambiguous_request", new=AsyncMock()) as classifier:
+            response = self.post_chat(
+                "quick",
+                (
+                    "I'm anxious about traveling alone; can you book a room and help "
+                    "me decide whether to go?"
+                ),
+            )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("think through", response.json()["reply"])
+        gemini.assert_awaited_once()
+        classifier.assert_not_awaited()
+        self.assertIn(
+            "chat_handler_quick_chat",
+            persisted["context"].decisions,
+        )
+        self.assertIn(
+            "chat_reason_mixed_external_support",
+            persisted["context"].decisions,
+        )
+
+    def test_saved_chat_external_confirmation_is_refused_before_memory_retrieval(self):
+        user = User(id=uuid.uuid4(), firebase_uid="verified-user")
+        claims = {"uid": "verified-user", "email_verified": True}
+        conversation = SimpleNamespace(id=uuid.uuid4(), user_id=user.id)
+        saved_turns = [
+            SimpleNamespace(
+                id=uuid.uuid4(),
+                role="assistant",
+                content=(
+                    "I can't look up live information or take actions in external "
+                    "services. Please use the official service or its help centre."
+                ),
+            ),
+            SimpleNamespace(
+                id=uuid.uuid4(),
+                role="user",
+                content="Could you book a room for me?",
+            ),
+        ]
+        persisted = {}
+        with patch.object(main, "persist_request", side_effect=lambda context: persisted.update(context=context)), \
+             patch.object(main, "verify_token", return_value=claims), \
+             patch.object(main, "_provision_user", return_value=user), \
+             patch.object(main, "_owned", return_value=conversation) as owned, \
+             patch.object(main, "lock_active_user"), \
+             patch.object(self.db, "scalars", return_value=saved_turns), \
+             patch.object(main, "_gemini", new=AsyncMock()) as gemini, \
+             patch.object(main, "classify_ambiguous_request", new=AsyncMock()) as classifier, \
+             patch.object(main, "process_one_pending_extraction", new=AsyncMock()) as extraction, \
+             patch.object(main, "retrieve", new=AsyncMock()) as retrieve, \
+             patch.object(main, "past_chat_retrieve") as past_chat:
+            response = self.post_chat(
+                "account",
+                "yes, do it",
+                token="verified-token",
+            )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("official service", response.json()["reply"])
+        self.assertEqual(owned.call_count, 1)
+        gemini.assert_not_awaited()
+        classifier.assert_not_awaited()
+        extraction.assert_not_awaited()
+        retrieve.assert_not_awaited()
+        past_chat.assert_not_called()
+        self.assertIn(
+            "chat_reason_out_of_scope_external_task",
+            persisted["context"].decisions,
+        )
 
     def test_other_person_records_are_declined_before_saved_context_lookup(self):
         user = User(id=uuid.uuid4(), firebase_uid="verified-user")

@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Literal
 import httpx
 from dotenv import load_dotenv
-from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
+from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field, field_validator, model_validator
@@ -16,12 +16,12 @@ from sqlalchemy.orm import Session
 from app.api.auth import router as auth_router
 from app.auth.firebase_auth import require_verified_email, verified_firebase_claims, verify_token
 from app.db.models import Conversation, Memory, MemoryConsent, MemoryEmbedding, MemoryEvent, Message, User, UserPreference
-from app.db.session import get_db
+from app.db.session import get_db, make_engine, SessionLocal
 from app.services.memory import content_fingerprint, embed_text, followup_candidate, lexical_retrieve, past_chat_retrieve, process_one_pending_extraction, retrieve, vector_schema_available
 from app.services.gemini_client import GeminiDailyCallLimitExceeded, api_key_for, post_json
 from app.services.output_validation import contains_blocked_contact_info
 from app.services.audit import add_decision, add_source, begin_request, end_request, initialize_chat_timings, operation_summaries, persist_request, record_stage_timing, set_actor, set_final_outcome
-from app.services.chat_router import ChatAgent, ChatDecision, ChatIntent, ChatLanguage, ChatOutcome, ChatReasonCode, OUT_OF_SCOPE_RESPONSE, QUICK_CHAT_ACTIVE_TOPIC_MAX_CHARS, QUICK_CHAT_CONTEXT_MAX_CHARS, QUICK_CHAT_CONTEXT_MAX_TURNS, QUICK_CHAT_SUMMARY_MAX_CHARS, classify_ambiguous_request, classifier_failure_decision, fixed_clarification_reply, resolve_classifier_decision, resolve_language_preference, route_chat
+from app.services.chat_router import ChatAgent, ChatDecision, ChatIntent, ChatLanguage, ChatOutcome, ChatReasonCode, OUT_OF_SCOPE_RESPONSE, QUICK_CHAT_ACTIVE_TOPIC_MAX_CHARS, QUICK_CHAT_CONTEXT_MAX_CHARS, QUICK_CHAT_CONTEXT_MAX_TURNS, QUICK_CHAT_SUMMARY_MAX_CHARS, classify_ambiguous_request, classifier_failure_decision, fixed_clarification_reply, is_external_task_confirmation, resolve_classifier_decision, resolve_language_preference, route_chat
 from app.services.pii import sanitize_text
 from app.services.deletion import ensure_subject_not_deleted, lock_active_user, job_for_receipt, mark_browser_cleared, process_deletion_job, public_status, start_deletion
 
@@ -116,9 +116,46 @@ def _audit_chat_outcome(outcome: str) -> None:
     set_final_outcome(outcome)
 
 
+def _audit_postgres_operations(context, persisted: bool) -> str:
+    if not persisted:
+        return "users.select_id" if context.actor_user_id is not None else "none"
+    operations = (
+        ["users.select_id"]
+        if context.actor_user_id is not None
+        else []
+    )
+    operations.append("audit_requests.insert")
+    if context.sources:
+        operations.append("audit_sources.insert")
+    if context.operations:
+        operations.append("audit_operations.insert")
+    operations.append("audit_requests.update")
+    return ",".join(operations)
+
+
+def _persist_request_in_background(context) -> None:
+    persistence_started = time.monotonic()
+    try:
+        persisted = persist_request(context)
+        logger.info(
+            "audit_persist request_id=%s outcome=%s elapsed_ms=%d audit_postgres_ops=%s",
+            context.request_id,
+            "success" if persisted else "skipped",
+            max(0, int((time.monotonic() - persistence_started) * 1000)),
+            _audit_postgres_operations(context, persisted),
+        )
+    except Exception as exc:
+        logger.error(
+            "audit_persist_failure request_id=%s elapsed_ms=%d error_type=%s postgres_ops=partial_or_unknown",
+            context.request_id,
+            max(0, int((time.monotonic() - persistence_started) * 1000)),
+            type(exc).__name__,
+        )
+
+
 @app.exception_handler(OperationalError)
 async def database_unavailable(request: Request, exc: Exception):
-    return JSONResponse(status_code=503, content={"detail": "Database service is temporarily unavailable."})
+    return JSONResponse(status_code=503, content={"detail": "The database cannot be reached. Check that PostgreSQL is running and DATABASE_URL points to an available database."})
 app.add_exception_handler(InterfaceError, database_unavailable)
 
 @app.middleware("http")
@@ -130,6 +167,7 @@ async def request_diagnostics(request: Request, call_next):
     request.state.request_started_at = started
     audit_context, audit_token = begin_request(request_id, request.method)
     audit_context.started_at_monotonic = started
+    defer_audit_persistence = False
     if request.url.path == "/chat":
         initialize_chat_timings()
     response = None
@@ -152,15 +190,8 @@ async def request_diagnostics(request: Request, call_next):
             _audit_chat_outcome(f"http_{status_code}")
         handler_elapsed_ms = max(0, int((time.monotonic() - started) * 1000))
         if request.method != "OPTIONS" and route != "/health" and route not in {"/openapi.json", "/docs", "/redoc"}:
-            audit_started = time.monotonic()
-            try:
-                persist_request(audit_context)
-            except Exception as exc:
-                logger.error("audit_persist_failure request_id=%s error_type=%s", request_id, type(exc).__name__)
-            record_stage_timing(
-                "audit_persistence",
-                max(0, int((time.monotonic() - audit_started) * 1000)),
-            )
+            record_stage_timing("audit_persistence", "deferred")
+            defer_audit_persistence = True
         total_before_send_ms = max(0, int((time.monotonic() - started) * 1000))
         audit_context.latency_ms = total_before_send_ms
         if route == "/chat":
@@ -197,6 +228,12 @@ async def request_diagnostics(request: Request, call_next):
     audit_context.latency_ms = int((time.monotonic() - started) * 1000)
     if request.method != "OPTIONS":
         logger.info("http_request request_id=%s method=%s route=%s status=%d elapsed_ms=%d", request_id, request.method, route, response.status_code, int((time.monotonic() - started) * 1000))
+    if defer_audit_persistence:
+        background_tasks = BackgroundTasks()
+        if response.background is not None:
+            background_tasks.add_task(response.background)
+        background_tasks.add_task(_persist_request_in_background, audit_context)
+        response.background = background_tasks
     return response
 
 @app.exception_handler(ProgrammingError)
@@ -220,6 +257,10 @@ Scope:
 - Out of scope: "What does the transport layer do?", "34+45", "solve my homework", or "write Python code." Decline the excluded task.
 - Classify the latest message on its own for scope. Earlier supportive conversation can inform an allowed reply, but cannot make a new factual, tutoring, arithmetic, homework, or coding request in scope.
 - For a mixed request, help only with its genuine planning, reflection, emotional-support, or check-in part. Do not answer the excluded factual question, teach or solve homework, provide assignment answers, or write/debug code; never offer a calculation or manual workaround instead of declining a coding request.
+- Do not look up live information, explain how to operate an external service, or perform actions in external services. For those requests, give a short neutral referral to the official service or help centre; do not provide task steps or request login, payment, or other sensitive details.
+- When a request combines an external task with a genuine personal decision or emotional-support request, acknowledge the concern and address only the personal decision or emotional support. Never provide a walkthrough or imply that you can perform the external task. If stress is mentioned but the only task is external, use a brief empathetic referral.
+- Do not classify a message as out of scope just because it mentions food, travel, an account, or another external service. Personal reflection and decision support about those topics are allowed.
+- Answer direct questions about Buddy's role or identity plainly and honestly. Buddy is an AI companion, not a person; do not claim human feelings, needs, memories, or experiences. Match the user's language and honor an explicit reply-language preference.
 - Do not infer an out-of-scope task merely from a number or a mention of maths.
 - If a follow-up lacks enough context, ask one brief clarifying question.
 
@@ -546,8 +587,52 @@ async def _generate_conversation_title(first_message: str) -> str:
     except Exception:
         return FALLBACK_CONVERSATION_TITLE
 
+async def _finish_conversation_title(user_id: uuid.UUID, conversation_id: uuid.UUID, first_message: str, should_generate: bool) -> None:
+    title_started = time.monotonic()
+    generated_title = FALLBACK_CONVERSATION_TITLE
+    try:
+        if should_generate:
+            generated_title = await _generate_conversation_title(first_message)
+    except Exception as exc:
+        logger.warning("Conversation title generation failed; error_type=%s", type(exc).__name__)
+    finally:
+        record_stage_timing(
+            "title_generation",
+            max(0, int((time.monotonic() - title_started) * 1000))
+            if should_generate
+            else "skipped",
+        )
+
+    if contains_blocked_contact_info(generated_title):
+        generated_title = FALLBACK_CONVERSATION_TITLE
+    title_persistence_started = time.monotonic()
+    try:
+        with SessionLocal(bind=make_engine()) as title_db:
+            lock_active_user(title_db, user_id)
+            title_db.execute(
+                update(Conversation)
+                .where(
+                    Conversation.id == conversation_id,
+                    Conversation.user_id == user_id,
+                    Conversation.title == DEFAULT_CONVERSATION_TITLE,
+                )
+                .values(
+                    title=generated_title or FALLBACK_CONVERSATION_TITLE,
+                    updated_at=datetime.now(timezone.utc),
+                ),
+                execution_options={"synchronize_session": False},
+            )
+            title_db.commit()
+    except Exception as exc:
+        logger.warning("Conversation title persistence failed; error_type=%s", type(exc).__name__)
+    finally:
+        record_stage_timing(
+            "title_persistence",
+            max(0, int((time.monotonic() - title_persistence_started) * 1000)),
+        )
+
 @app.post("/chat")
-async def chat(body: ChatRequest, request: Request, user: User | None = Depends(optional_chat_user), db: Session = Depends(get_db)):
+async def chat(body: ChatRequest, request: Request, background_tasks: BackgroundTasks, user: User | None = Depends(optional_chat_user), db: Session = Depends(get_db)):
     request_started = getattr(request.state, "request_started_at", time.monotonic())
     risk = bool(RISK.search(body.message))
     sanitized_message = sanitize_text(body.message)
@@ -599,12 +684,12 @@ async def chat(body: ChatRequest, request: Request, user: User | None = Depends(
         context_summary=safe_context_summary,
         active_topic=safe_active_topic,
     )
-    record_stage_timing(
-        "routing",
-        max(0, int((time.monotonic() - routing_started) * 1000)),
-    )
-    add_decision(f"chat_route_{decision.reason_code.value}")
     if decision.outcome == ChatOutcome.AUTHENTICATION_REQUIRED:
+        record_stage_timing(
+            "routing",
+            max(0, int((time.monotonic() - routing_started) * 1000)),
+        )
+        add_decision(f"chat_route_{decision.reason_code.value}")
         _audit_chat_route(decision)
         _audit_chat_handler(decision, request.state.request_id)
         _audit_chat_outcome("authentication_required")
@@ -612,6 +697,11 @@ async def chat(body: ChatRequest, request: Request, user: User | None = Depends(
     client_host = request.client.host if request.client else None
     message_allowed = _consume_chat_message_slot(body.mode, user, client_host)
     if not message_allowed:
+        record_stage_timing(
+            "routing",
+            max(0, int((time.monotonic() - routing_started) * 1000)),
+        )
+        add_decision(f"chat_route_{decision.reason_code.value}")
         add_decision("chat_message_rate_limited")
         if not risk:
             decision = ChatDecision(
@@ -631,6 +721,45 @@ async def chat(body: ChatRequest, request: Request, user: User | None = Depends(
                 "conversation_id": body.conversation_id if body.mode == "account" else None,
                 "memory_suggestions": [],
             }
+    account_scope_conversation = None
+    account_scope_history = None
+    if (
+        decision.outcome == ChatOutcome.CLASSIFY
+        and body.mode == "account"
+        and user is not None
+        and body.conversation_id
+        and is_external_task_confirmation(safe_message)
+    ):
+        lock_active_user(db, user.id)
+        account_scope_conversation = _owned(db, user, body.conversation_id)
+        account_scope_history = list(db.scalars(
+            select(Message)
+            .where(Message.conversation_id == account_scope_conversation.id)
+            .order_by(Message.created_at.desc())
+            .limit(2)
+        ))
+        routing_turns = [
+            {"role": turn.role, "content": sanitize_text(turn.content).value}
+            for turn in reversed(account_scope_history)
+        ]
+        decision = route_chat(
+            mode=body.mode,
+            message=safe_message,
+            authenticated=True,
+            crisis=risk,
+            recent_turns=routing_turns,
+        )
+        if decision.reason_code == ChatReasonCode.OUT_OF_SCOPE_EXTERNAL_TASK:
+            add_source("conversation", account_scope_conversation.id)
+            for turn in account_scope_history:
+                add_source("message", turn.id)
+        else:
+            account_scope_history = None
+    record_stage_timing(
+        "routing",
+        max(0, int((time.monotonic() - routing_started) * 1000)),
+    )
+    add_decision(f"chat_route_{decision.reason_code.value}")
     if decision.outcome == ChatOutcome.CLASSIFY:
         classification_started = time.monotonic()
         classifier_turns = quick_history if body.mode == "quick" else ()
@@ -682,6 +811,7 @@ async def chat(body: ChatRequest, request: Request, user: User | None = Depends(
         ChatOutcome.CLARIFY,
         ChatOutcome.FIXED_PLANNING,
         ChatOutcome.FIXED_PREFERENCE,
+        ChatOutcome.FIXED_INFO,
         ChatOutcome.SAVED_CHAT_GUIDANCE,
     }:
         _audit_chat_outcome(decision.outcome.value)
@@ -734,8 +864,9 @@ async def chat(body: ChatRequest, request: Request, user: User | None = Depends(
         return {"reply": reply, "safety_notice": risk, "conversation_id": None, "memory_suggestions": []}
     if user is None: raise HTTPException(401, "Firebase sign-in required")
     if not body.conversation_id: raise HTTPException(400, "Create or select a conversation before sending a message.")
-    lock_active_user(db, user.id)
-    c = _owned(db, user, body.conversation_id); rid = body.request_id or str(uuid.uuid4())
+    if account_scope_conversation is None:
+        lock_active_user(db, user.id)
+    c = account_scope_conversation or _owned(db, user, body.conversation_id); rid = body.request_id or str(uuid.uuid4())
     add_source("conversation", c.id)
     prior = db.scalar(select(Message).where(Message.conversation_id == c.id, Message.client_request_id == rid))
     if prior:
@@ -744,7 +875,7 @@ async def chat(body: ChatRequest, request: Request, user: User | None = Depends(
             _audit_chat_outcome("idempotent_replay")
             return {"reply": sanitize_text(saved.content).value, "conversation_id": str(c.id), "conversation": _conv(c), "memory_suggestions": []}
     history_started = time.monotonic()
-    history = list(db.scalars(select(Message).where(Message.conversation_id == c.id).order_by(Message.created_at.desc()).limit(19)))
+    history = account_scope_history or list(db.scalars(select(Message).where(Message.conversation_id == c.id).order_by(Message.created_at.desc()).limit(19)))
     record_stage_timing(
         "conversation_history",
         max(0, int((time.monotonic() - history_started) * 1000)),
@@ -859,42 +990,13 @@ async def chat(body: ChatRequest, request: Request, user: User | None = Depends(
             max(0, int((time.monotonic() - persistence_started) * 1000)),
         )
     if first_exchange:
-        title_started = time.monotonic()
-        try:
-            lock_active_user(db, user.id)
-            generated_title = (
-                FALLBACK_CONVERSATION_TITLE
-                if risk or missing_followup_context
-                else await _generate_conversation_title(safe_message)
-            )
-        except Exception:
-            generated_title = FALLBACK_CONVERSATION_TITLE
-        finally:
-            record_stage_timing(
-                "title_generation",
-                max(0, int((time.monotonic() - title_started) * 1000))
-                if not risk and not missing_followup_context
-                else "skipped",
-            )
-        if contains_blocked_contact_info(generated_title):
-            generated_title = FALLBACK_CONVERSATION_TITLE
-        # The conditional update protects a manual rename made while generation
-        # was in flight. Title generation is best effort and never affects reply success.
-        title_persistence_started = time.monotonic()
-        try:
-            lock_active_user(db, user.id)
-            db.execute(update(Conversation).where(Conversation.id == c.id, Conversation.user_id == user.id, Conversation.title == DEFAULT_CONVERSATION_TITLE).values(title=generated_title or FALLBACK_CONVERSATION_TITLE, updated_at=datetime.now(timezone.utc)), execution_options={"synchronize_session": False})
-            db.commit()
-            db.expire(c)
-            db.refresh(c)
-        except Exception as exc:
-            db.rollback()
-            logger.warning("Conversation title persistence failed; error_type=%s", type(exc).__name__)
-        finally:
-            record_stage_timing(
-                "title_persistence",
-                max(0, int((time.monotonic() - title_persistence_started) * 1000)),
-            )
+        background_tasks.add_task(
+            _finish_conversation_title,
+            user.id,
+            c.id,
+            safe_message,
+            not risk and not missing_followup_context,
+        )
     if memory_enabled and not risk and not missing_followup_context:
         extraction_started = time.monotonic()
         try:

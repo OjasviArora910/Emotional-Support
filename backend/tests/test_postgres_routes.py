@@ -280,7 +280,7 @@ class PostgreSQLRouteTests(unittest.TestCase):
                     with patch.object(main, "_generate_conversation_title", new=AsyncMock(return_value="A friendship at work")):
                         response = client.post("/chat", headers=headers, json={"mode": "account", "message": "I had a difficult day with a friend at work.", "conversation_id": generated["id"]})
                     self.assertEqual(response.status_code, 200)
-                    self.assertEqual(response.json()["conversation"]["title"], "A friendship at work")
+                    self.assertEqual(response.json()["conversation"]["title"], main.DEFAULT_CONVERSATION_TITLE)
                     saved_titles = [item["title"] for item in client.get("/conversations").json()]
                     self.assertIn("A friendship at work", saved_titles)
 
@@ -288,14 +288,16 @@ class PostgreSQLRouteTests(unittest.TestCase):
                     with patch.object(main, "_generate_conversation_title", side_effect=generate_after_manual_rename):
                         race_response = client.post("/chat", headers=headers, json={"mode": "account", "message": "I am thinking through a personal topic.", "conversation_id": manual["id"]})
                     self.assertEqual(race_response.status_code, 200)
-                    self.assertEqual(race_response.json()["conversation"]["title"], "A title chosen by me")
+                    self.assertEqual(race_response.json()["conversation"]["title"], main.DEFAULT_CONVERSATION_TITLE)
+                    self.assertIn("A title chosen by me", [item["title"] for item in client.get("/conversations").json()])
 
                     fallback = client.post("/conversations", json={"title": "New conversation"}).json()
                     with patch.object(main, "_generate_conversation_title", side_effect=RuntimeError("title provider unavailable")):
                         fallback_response = client.post("/chat", headers=headers, json={"mode": "account", "message": "Let's talk about a hobby.", "conversation_id": fallback["id"]})
                     self.assertEqual(fallback_response.status_code, 200)
                     self.assertEqual(fallback_response.json()["reply"], "A supportive reply.")
-                    self.assertEqual(fallback_response.json()["conversation"]["title"], main.FALLBACK_CONVERSATION_TITLE)
+                    self.assertEqual(fallback_response.json()["conversation"]["title"], main.DEFAULT_CONVERSATION_TITLE)
+                    self.assertIn(main.FALLBACK_CONVERSATION_TITLE, [item["title"] for item in client.get("/conversations").json()])
         finally:
             main.app.dependency_overrides.pop(verified_firebase_claims, None)
             main.app.dependency_overrides.pop(verified_firebase_uid, None)

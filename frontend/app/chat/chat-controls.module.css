@@ -53,6 +53,21 @@
   font-size: inherit;
 }
 
+.voiceLanguage {
+  max-width: 90px;
+  height: 39px;
+  padding: 0 6px;
+  border: 1px solid #e8e9e4;
+  border-radius: 9px;
+  background: white;
+  color: #53675a;
+  font-size: 11px;
+}
+
+.voiceLanguage:disabled {
+  opacity: 0.65;
+}
+
 .mobileConversationControls {
   display: none;
 }
