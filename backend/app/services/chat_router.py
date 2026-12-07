@@ -17,6 +17,8 @@ QUICK_CHAT_CONTEXT_MAX_TURNS = 12
 QUICK_CHAT_CONTEXT_MAX_CHARS = 6000
 QUICK_CHAT_SUMMARY_MAX_CHARS = 2400
 QUICK_CHAT_ACTIVE_TOPIC_MAX_CHARS = 1000
+QUICK_CHAT_RECALL_MAX_EXCERPTS = 3
+QUICK_CHAT_RECALL_MAX_CHARS = 1200
 
 
 class ChatAgent(str, Enum):
@@ -351,8 +353,12 @@ _ARITHMETIC_CUE = re.compile(
 )
 _SAVED_HISTORY_REQUEST = re.compile(
     r"\b(?:what|who|when|where|how)\s+do\s+you\s+(?:remember|recall|know)\b"
+    r"|\bdo\s+you\s+(?:remember|recall)\s+what\s+i\s+(?:told|said|mentioned)\b"
     r"|\bwhat(?:'s|\s+is|\s+was)\s+my\b"
     r"|\bwhat\s+did\s+i\s+(?:tell|say|mention)\b"
+    r"|\bwhat\s+have\s+i\s+told\s+you\b"
+    r"|\bwhat\s+was\s+i\s+saying\s+about\b"
+    r"|\bremind\s+me\s+what\s+i\s+(?:said|told)\b"
     r"|\b(?:last time|earlier chat|previous chat|saved chat|past conversation|"
     r"our old chat|my history|my memories)\b"
     r"|\b(?:kya|tumhe)\s+(?:yaad|pichli chat)\b"
@@ -831,6 +837,7 @@ def route_chat(
     language_preference: ChatLanguage | None = None,
     context_summary: str = "",
     active_topic: str = "",
+    session_recall_available: bool = False,
 ) -> ChatDecision:
     """Choose a handler using verified auth, selected mode, and narrow local rules."""
     if mode == "account" and not authenticated:
@@ -873,6 +880,18 @@ def route_chat(
 
     if _SAVED_HISTORY_REQUEST.search(message):
         if mode == "quick":
+            if (
+                session_recall_available
+                and not _out_of_scope_task(message)
+                and not _is_external_task(message)
+            ):
+                return ChatDecision(
+                    ChatAgent.QUICK_CHAT,
+                    ChatIntent.CONTEXTUAL_FOLLOW_UP,
+                    ChatReasonCode.CONTEXTUAL_FOLLOW_UP,
+                    ChatOutcome.GENERATE_REPLY,
+                    False,
+                )
             return ChatDecision(
                 ChatAgent.INVALID_REQUEST,
                 ChatIntent.SAVED_HISTORY,

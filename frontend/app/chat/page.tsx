@@ -45,6 +45,58 @@ const QUICK_CHAT_CONTEXT_MAX_TURNS = 12;
 const QUICK_CHAT_CONTEXT_MAX_CHARS = 6000;
 const QUICK_CHAT_SUMMARY_MAX_CHARS = 2400;
 const QUICK_CHAT_ACTIVE_TOPIC_MAX_CHARS = 1000;
+const QUICK_CHAT_RECALL_MAX_EXCERPTS = 3;
+const QUICK_CHAT_RECALL_MAX_CHARS = 1200;
+
+function quickChatRecallTerms(message: string): string[] | null {
+  const recallRequest = /\b(?:what|who|when|where|how)\s+do\s+you\s+(?:remember|recall|know)\b|\bwhat(?:'s|\s+is|\s+was)\s+my\b|\bwhat\s+did\s+i\s+(?:tell|say|mention)\b|\b(?:remind me what i|what have i told you|what was i saying about)\b|\bdo you (?:remember|recall)\s+what i\s+(?:told|said|mentioned)\b/i;
+  if (!recallRequest.test(message)) return null;
+
+  const stopWords = new Set([
+    'about', 'and', 'can', 'did', 'do', 'have', 'i', 'me', 'mention',
+    'mentioned', 'my', 'of', 'recall', 'remember', 'remind', 'said', 'say',
+    'tell', 'told', 'what', 'when', 'where', 'which', 'who', 'why', 'you',
+  ]);
+  return (message.toLowerCase().match(/[a-z\u0900-\u097f]{3,}/g) || [])
+    .filter((term) => !stopWords.has(term));
+}
+
+function selectQuickChatRecallExcerpts(
+  transcript: QuickChatTurn[],
+  message: string,
+): string[] {
+  const terms = quickChatRecallTerms(message);
+  if (!terms) return [];
+
+  const olderTurns = transcript.slice(0, Math.max(0, transcript.length - QUICK_CHAT_CONTEXT_MAX_TURNS));
+  const candidates: { content: string; index: number; userIndex: number; score: number }[] = [];
+  let userIndex = 0;
+  olderTurns.forEach((turn, index) => {
+    if (turn.role !== 'user') return;
+    userIndex += 1;
+    const content = turn.content.replace(/\s+/g, ' ').trim();
+    const contentTerms = new Set(content.toLowerCase().match(/[a-z\u0900-\u097f]{3,}/g) || []);
+    const score = terms.reduce((total, term) => total + Number(contentTerms.has(term)), 0);
+    if (content && (terms.length === 0 || score > 0)) {
+      candidates.push({ content, index, userIndex, score });
+    }
+  });
+  candidates.sort((left, right) => right.score - left.score || right.index - left.index);
+  const selected = candidates
+    .slice(0, QUICK_CHAT_RECALL_MAX_EXCERPTS)
+    .sort((left, right) => left.index - right.index);
+
+  let remainingChars = QUICK_CHAT_RECALL_MAX_CHARS;
+  const excerpts: string[] = [];
+  for (const candidate of selected) {
+    if (remainingChars <= 0) break;
+    const label = `User turn ${candidate.userIndex}: `;
+    const excerpt = `${label}${candidate.content}`.slice(0, remainingChars);
+    if (excerpt.length > label.length) excerpts.push(excerpt);
+    remainingChars -= excerpt.length;
+  }
+  return excerpts;
+}
 
 function detectQuickChatLanguagePreference(text: string): QuickChatLanguage | null {
   const lower = text.toLowerCase();
@@ -319,6 +371,9 @@ function ChatInner() {
     const restoreFocus = Boolean(composerForm.current?.contains(document.activeElement));
     const contextGeneration = quickContextGeneration.current;
     const quickTurns = mode === 'quick' ? boundQuickChatHistory(quickHistory.current) : [];
+    const quickRecallExcerpts = mode === 'quick'
+      ? selectQuickChatRecallExcerpts(quickHistory.current, text)
+      : [];
     const contextSummary = mode === 'quick' ? quickContextSummary.current : '';
     const activeTopic = mode === 'quick' ? quickActiveTopic.current : '';
     if (mode === 'quick') {
@@ -375,8 +430,9 @@ function ChatInner() {
             ? { conversation_id: targetConversationId }
             : {
                 quick_history: quickTurns,
-              quick_context_summary: contextSummary,
-              quick_active_topic: activeTopic,
+                quick_context_summary: contextSummary,
+                quick_active_topic: activeTopic,
+                quick_recall_excerpts: quickRecallExcerpts,
                 language_preference: quickLanguagePreference.current,
               }),
         }),
