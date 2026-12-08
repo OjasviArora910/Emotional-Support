@@ -5,7 +5,7 @@ import { Suspense } from 'react';
 import Link from 'next/link';
 import { ArrowUp, Heart, Mic, Square, LogOut, Brain, ShieldCheck } from 'lucide-react';
 import { fetchApi, newRequestId } from '../../lib/api';
-import { composeSpeechDraft, splitSpeechResults, type SpeechRecognitionResultLike } from '../../lib/speechRecognition';
+import { createSpeechSession, type SpeechRecognitionLike } from '../../lib/speechRecognition';
 import { ProtectedRoute } from '../../components/auth/ProtectedRoute';
 import { authClient } from '../../lib/auth';
 import { useAuth } from '../../components/auth/AuthProvider';
@@ -24,15 +24,6 @@ type MemorySuggestion = {
   replaces_memory_id: string | null;
   replaces_memory_content: string | null;
   requires_consent: boolean;
-};
-type SpeechRecognitionLike = {
-  lang: string;
-  interimResults: boolean;
-  onresult: ((event: { results: ArrayLike<SpeechRecognitionResultLike> }) => void) | null;
-  onerror: ((event: { error: string }) => void) | null;
-  onend: (() => void) | null;
-  start: () => void;
-  stop: () => void;
 };
 const categoryLabels: Record<Category, string> = {
   user_profile: 'Profile',
@@ -197,10 +188,7 @@ function ChatInner() {
   const messageInput = useRef<HTMLInputElement>(null);
   const activeConversation = useRef('');
   const bottom = useRef<HTMLDivElement>(null);
-  const recognition = useRef<SpeechRecognitionLike | null>(null);
-  const speechRecordingGeneration = useRef(0);
-  const recordingBaseDraft = useRef('');
-  const finalizedSpeechTranscript = useRef('');
+  const speechSession = useRef<ReturnType<typeof createSpeechSession> | null>(null);
   const currentConversation = conversations.find((item) => item.id === (requestedConversationId || conversationId));
   const openingRequestedConversation = mode === 'account' && (!ready || loadedConversationId !== requestedConversationId);
   const visibleMessages = mode !== loadedMode || openingRequestedConversation ? [] : messages;
@@ -213,29 +201,14 @@ function ChatInner() {
     quickLanguagePreference.current = null;
   }
 
-  function invalidateSpeechRecording() {
-    speechRecordingGeneration.current += 1;
-    const activeRecognition = recognition.current;
-    recognition.current = null;
-    recordingBaseDraft.current = '';
-    finalizedSpeechTranscript.current = '';
-    setRecording(false);
-    activeRecognition?.stop();
-  }
-
-  function resetSpeechRecording() {
-    if (recognition.current) {
-      updateDraft(composeSpeechDraft(
-        recordingBaseDraft.current,
-        finalizedSpeechTranscript.current,
-      ));
-    }
-    invalidateSpeechRecording();
+  function cancelSpeechRecording(keepFinal = false) {
+    speechSession.current?.cancel(keepFinal);
+    speechSession.current = null;
   }
 
   useEffect(() => {
     let active = true;
-    resetSpeechRecording();
+    cancelSpeechRecording(true);
     if (quickContextMode.current !== mode) {
       quickContextMode.current = mode;
       quickContextGeneration.current += 1;
@@ -315,13 +288,15 @@ function ChatInner() {
     return () => { active = false; };
   }, [mode, requestedConversationId, router]);
 
-  useEffect(() => () => {
-    speechRecordingGeneration.current += 1;
-    const activeRecognition = recognition.current;
-    recognition.current = null;
-    recordingBaseDraft.current = '';
-    finalizedSpeechTranscript.current = '';
-    activeRecognition?.stop();
+  useEffect(() => {
+    const onPageHide = () => cancelSpeechRecording();
+    window.addEventListener('pagehide', onPageHide);
+    return () => {
+      window.removeEventListener('pagehide', onPageHide);
+      const session = speechSession.current;
+      speechSession.current = null;
+      session?.cancel();
+    };
   }, []);
 
   function updateDraft(value: string | ((current: string) => string)) {
@@ -380,7 +355,7 @@ function ChatInner() {
       const requestedLanguage = detectQuickChatLanguagePreference(text);
       if (requestedLanguage) quickLanguagePreference.current = requestedLanguage;
     }
-    invalidateSpeechRecording();
+    cancelSpeechRecording();
     updateDraft('');
     busyRef.current = true;
     setBusy(true);
@@ -500,7 +475,7 @@ function ChatInner() {
 
   function selectConversation(id: string) {
       if (!id || id === requestedConversationId) return;
-      resetSpeechRecording();
+      cancelSpeechRecording(true);
       activeConversation.current = id;
       setReady(false);
       setMessages([]);
@@ -512,7 +487,7 @@ function ChatInner() {
 
   async function createConversation(): Promise<Conversation | null> {
       if (creatingConversation.current) return null;
-      resetSpeechRecording();
+      cancelSpeechRecording(true);
       creatingConversation.current = true;
       setError('');
       try {
@@ -578,6 +553,7 @@ function ChatInner() {
         const remaining = conversations.filter((item) => item.id !== targetId);
         setConversations(remaining);
         if (activeConversation.current !== targetId) return;
+        cancelSpeechRecording(true);
         setConversationId('');
         setMessages([]);
         setLoadedConversationId('');
@@ -651,67 +627,38 @@ function ChatInner() {
   }
 
   function mic() {
-    if (recording) {
-      recognition.current?.stop();
+    if (speechSession.current?.listening) {
+      speechSession.current.stop();
       return;
     }
-    const w = window as unknown as {
+    const browser = window as unknown as {
       SpeechRecognition?: new () => SpeechRecognitionLike;
       webkitSpeechRecognition?: new () => SpeechRecognitionLike;
     };
-    const Constructor = w.SpeechRecognition || w.webkitSpeechRecognition;
-    if (!Constructor) {
+    const Recognition = browser.SpeechRecognition || browser.webkitSpeechRecognition;
+    if (!Recognition) {
       setError('Voice input is not available in this browser. You can type instead.');
       return;
     }
-    resetSpeechRecording();
-    recordingBaseDraft.current = draftRef.current;
-    const generation = speechRecordingGeneration.current;
-    const rec = new Constructor();
-    recognition.current = rec;
-    rec.lang = speechInputLanguage === 'hi' ? 'hi-IN' : 'en-IN';
-    rec.interimResults = true;
-    rec.onresult = (event) => {
-      if (generation !== speechRecordingGeneration.current) return;
-      const transcript = splitSpeechResults(event.results);
-      finalizedSpeechTranscript.current = transcript.finalized;
-      updateDraft(composeSpeechDraft(
-        recordingBaseDraft.current,
-        transcript.finalized,
-        transcript.interim,
-      ));
-    };
-    rec.onerror = (event) => {
-      if (generation === speechRecordingGeneration.current) {
-        setError('Microphone: ' + event.error);
-      }
-    };
-    rec.onend = () => {
-      if (generation !== speechRecordingGeneration.current) return;
-      updateDraft(composeSpeechDraft(
-        recordingBaseDraft.current,
-        finalizedSpeechTranscript.current,
-      ));
-      recognition.current = null;
-      recordingBaseDraft.current = '';
-      finalizedSpeechTranscript.current = '';
-      speechRecordingGeneration.current += 1;
-      setRecording(false);
-    };
-    try {
-      rec.start();
-      setRecording(true);
-    } catch {
-      recognition.current = null;
-      speechRecordingGeneration.current += 1;
-      recordingBaseDraft.current = '';
-      finalizedSpeechTranscript.current = '';
-      setRecording(false);
-      setError('Could not start microphone.');
-    }
+
+    cancelSpeechRecording(true);
+    setError('');
+    const session = createSpeechSession({
+      createRecognition: () => new Recognition(),
+      language: speechInputLanguage === 'hi' ? 'hi-IN' : 'en-IN',
+      originalDraft: draftRef.current,
+      onDraft: updateDraft,
+      onListeningChange: (active) => {
+        if (speechSession.current === session) setRecording(active);
+      },
+      onError: setError,
+    });
+    speechSession.current = session;
+    session.start();
   }
 
   async function logout() {
+    cancelSpeechRecording();
     await authClient().auth.signOut();
     router.push('/');
   }
@@ -723,7 +670,7 @@ function ChatInner() {
   function startNewQuickChat() {
     quickContextGeneration.current += 1;
     clearQuickChatContext();
-    resetSpeechRecording();
+    cancelSpeechRecording(true);
     setMessages([]);
     setSuggestions([]);
     setSafety(false);
