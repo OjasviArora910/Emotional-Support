@@ -16,7 +16,7 @@ Allow/mixed requests dispatch to Quick Chat or verified Signed-in Chat according
 
 Quick Chat keeps its full transcript in page/browser memory and sends the latest message separately from up to 12 prior turns (6,000 characters). Older turns are carried in a client-generated extractive summary capped at 2,400 characters; the active topic/plan is capped at 1,000 characters, and language preference is retained separately. On clear recall requests, the client searches older user turns locally and sends up to three excerpts capped at 1,200 characters in a separate field; retrieval makes no provider call. The complete Quick Chat context is cleared by New Chat, leaving Quick Chat, or refreshing. It is PII-checked and never persisted to browser storage, PostgreSQL, memories, or raw audit logs. See [Quick Chat recall and load checks](quick-chat-recall-load-test.md) for backend tests and load-run instructions.
 
-For chat diagnostics, the browser sends one `X-Request-ID` and the same value as Saved Chat's idempotency ID; the backend echoes it, logs it, and stores it in `audit_requests` when that schema exists. `chat_dispatch` logs the request ID, handler entered, intent, reason, and decision outcome; `chat_trace` repeats the selected agent and handler and lists provider operations that actually ran. The same handler label is stored in the existing audit decisions field, so this routing detail needs no migration. Terminal timings identify stages as milliseconds, `skipped`, or `deferred`. Reply/extraction timings include nested provider work, and embedding provider time is part of memory retrieval, so do not sum overlapping stages and provider-call rows. First-conversation title generation and best-effort audit persistence run after the response body is sent; memory extraction remains part of the chat request. An unavailable database therefore does not delay Quick Chat for audit writes, while Account Memory still requires PostgreSQL for authentication, history, and message persistence. The last successful FastAPI database check recorded `0005_memory_followups`, where audit tables were absent. A later read-only check failed before confirming the database/schema/revision, so verify FastAPI and SQL Shell point to the same database before applying the non-vector `0007_privacy_audit_deletion` migration with approval.
+For chat diagnostics, the browser sends one `X-Request-ID` and the same value as Saved Chat's idempotency ID; the backend echoes it, logs it, and stores it in `audit_requests` when that schema exists. `chat_dispatch` logs the request ID, handler entered, intent, reason, and decision outcome; `chat_trace` repeats the selected agent and handler and lists provider operations that actually ran. The same handler label is stored in the existing audit decisions field, so this routing detail needs no migration. Terminal timings identify stages as milliseconds, `skipped`, or `deferred`. Reply/extraction timings include nested provider work, and embedding provider time is part of memory retrieval, so do not sum overlapping stages and provider-call rows. With synchronous Saved Chat, first-conversation title generation and best-effort audit persistence run after the response body is sent, and memory extraction runs in the request. With Redis enabled, the persistence worker runs title generation and memory extraction after committing the exchange. An unavailable database therefore does not delay Quick Chat for audit writes, while Account Memory still requires PostgreSQL for authentication, history, and message persistence. The last successful FastAPI database check recorded `0005_memory_followups`, where audit tables were absent. A later read-only check failed before confirming the database/schema/revision, so verify FastAPI and SQL Shell point to the same database before applying the non-vector `0007_privacy_audit_deletion` migration with approval.
 
 To add pgvector without Docker, install Visual Studio Build Tools with the C++ workload (including the MSVC C++ x64/x86 build tools and a Windows SDK), Git, and the server development headers for the exact PostgreSQL installation. Use the x64 Native Tools Command Prompt matching the installed Visual Studio version, opened as Administrator. These steps follow the [official pgvector Windows instructions](https://github.com/pgvector/pgvector#installation):
 
@@ -47,3 +47,51 @@ psql -h localhost -p 5432 -U postgres -d buddy_db -c "SELECT to_regclass('public
 Confirm Alembic reports `0004_pgvector`, the extension query returns a version, and `to_regclass` returns `memory_embeddings`. If `buddy_app` cannot create the extension, have a PostgreSQL administrator install it in `buddy_db`, then rerun the migration with a role that can create the table and indexes in the schema. Only after the migration succeeds, set `PGVECTOR_ENABLED=true` in `backend/.env` and restart the API. Missing server files or permissions make the migration fail and leave Alembic at `0003_memory_metadata`; it does not mark `0004` applied or remove existing schema/data.
 
 Firebase web identifiers are public. Admin credentials, PostgreSQL passwords, and Gemini keys are secrets. Never commit local env files or service-account JSON. Quick Chat calls Gemini but does not persist chat data. Account chat requires valid Firebase, PostgreSQL and Gemini configuration.
+
+## Redis-backed Saved Chat
+
+Saved Chat uses synchronous PostgreSQL by default. Apply the cleanup migration from `backend`. Use the first command for local PostgreSQL without pgvector. Use the second if you also maintain the pgvector branch.
+
+```powershell
+python -m alembic upgrade 0009_saved_chat_purges
+python -m alembic upgrade head
+```
+
+Revision `0009_saved_chat_purges` adds a table for retrying Redis cleanup after a conversation is deleted. It leaves the messages schema intact. Revision `0010_merge_saved_chat` joins the non-vector and pgvector branches.
+
+Start a dedicated Redis instance. This Docker example binds Redis to loopback and gives its append-only file a named volume.
+
+```powershell
+docker run -d --name buddy-redis -p 127.0.0.1:6379:6379 -v buddy-redis-data:/data redis:7.4 redis-server --appendonly yes --appendfsync everysec --maxmemory-policy noeviction
+```
+
+Add these settings to `backend/.env` in addition to the existing PostgreSQL, Firebase, and Gemini settings.
+
+```dotenv
+REDIS_URL=redis://127.0.0.1:6379/0
+SAVED_CHAT_REDIS_ENABLED=true
+SAVED_CHAT_CONTEXT_TTL_SECONDS=1800
+```
+
+From `backend`, run the API and worker in separate terminals using the activated Python environment.
+
+```powershell
+python -m pip install -r requirements.txt
+python -m uvicorn app.main:app --reload --reload-dir app --port 8000
+```
+
+```powershell
+python -m app.services.saved_chat_worker
+```
+
+Use the same PostgreSQL database and Redis URL for both processes. Keep the Redis URL in the backend environment. The API caches up to 19 recent messages, with the inactivity timer refreshed on use. Accepted exchanges enter a separate queue without an expiry. The worker writes each exchange to PostgreSQL and then removes the queue entry. While Redis is unavailable, history can show the committed portion and the API falls back to PostgreSQL if it can establish that Redis did not accept the new write. When acceptance cannot be confirmed, the client can retry with its original request ID. Keep the worker running until it drains pending exchanges and deletion cleanup before removing Redis.
+
+Use a private Redis instance with eviction disabled, persistence enabled, and sufficient memory and disk. The example uses AOF with `everysec`, which can lose roughly the last second of Redis-accepted exchanges during a crash, before PostgreSQL commits them. In-memory Redis or RDB snapshots can lose a larger window. AOF `always` reduces the local crash window at a latency cost. A lost volume or failover to a replica missing the write can still lose Redis-only exchanges. Deleted keys may also exist in prior AOF files or backups until those copies are rewritten or expire. [Redis persistence documentation](https://redis.io/docs/latest/operate/oss_and_stack/management/persistence/)
+
+To run the integration suite, point `DATABASE_URL` at a disposable PostgreSQL database migrated through `0009_saved_chat_purges` and `REDIS_URL` at a dedicated Redis test database. The tests mock Firebase claims and Gemini calls. Set the benchmark flag to print local latency medians.
+
+```powershell
+$env:BUDDY_SAVED_CHAT_TESTS = '1'
+$env:BUDDY_SAVED_CHAT_BENCHMARK = '1'
+python -m unittest discover -s tests -p test_saved_chat_redis.py -v
+```
