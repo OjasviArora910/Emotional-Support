@@ -9,7 +9,7 @@ import uuid
 from fastapi.testclient import TestClient
 
 from app import main
-from app.services.chat_router import ChatOutcome, route_chat
+from app.services.chat_router import ChatIntent, ChatOutcome, route_chat
 from test_chat_routing import FakeDb
 
 
@@ -48,6 +48,11 @@ class ReplyContinuityTests(unittest.TestCase):
         self.classifier.assert_not_awaited()
 
     def test_saved_continuation_uses_owned_history_without_recalling_other_chats(self):
+        for message in ("Aur batao.", "I meant the packing boxes."):
+            with self.subTest(message=message):
+                self._assert_saved_continuation(message)
+
+    def _assert_saved_continuation(self, message):
         case = CASES["Short follow-up"]
         user = SimpleNamespace(id=uuid.uuid4(), display_name=None)
         now = main.datetime.now(main.timezone.utc)
@@ -61,23 +66,55 @@ class ReplyContinuityTests(unittest.TestCase):
         ]
         rows = [SimpleNamespace(id=uuid.uuid4(), created_at=now, **turn) for turn in reversed(history)]
         main.app.dependency_overrides[main.optional_chat_user] = lambda: user
-        self.enterContext(patch.object(main, "lock_active_user"))
-        owned = self.enterContext(patch.object(main, "_owned", return_value=conversation))
-        retrieve = self.enterContext(patch.object(main, "retrieve", new_callable=AsyncMock))
-        self.enterContext(patch.dict(os.environ, {"SAVED_CHAT_REDIS_ENABLED": "false"}))
         self.db.scalars = Mock(side_effect=[rows[:2], rows])
-        response = self.client.post("/chat", json={
-            "mode": "account", "conversation_id": str(conversation.id), "message": case["message"],
-        })
+        with (
+            patch.object(main, "lock_active_user"),
+            patch.object(main, "_owned", return_value=conversation) as owned,
+            patch.object(main, "retrieve", new_callable=AsyncMock) as retrieve,
+            patch.object(main.saved_chat, "saved_message", return_value=None),
+            patch.dict(os.environ, {"SAVED_CHAT_REDIS_ENABLED": "false"}),
+        ):
+            response = self.client.post("/chat", json={
+                "mode": "account", "conversation_id": str(conversation.id), "message": message,
+            })
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["reply"], "Provider reply.")
         owned.assert_called_once()
         self.assertEqual(owned.call_args.args[1:], (user, str(conversation.id)))
         self.assertEqual(self.generate.await_args.args[0], [
-            *history, {"role": "user", "content": case["message"]},
+            *history, {"role": "user", "content": message},
         ])
         self.classifier.assert_not_awaited()
         retrieve.assert_not_awaited()
+
+    def test_clear_variants_do_not_fall_through_to_classification(self):
+        for name, message in (
+            ("Venting", "I had a really rough day."),
+            ("Venting", "I just need to vent about my shift."),
+            ("Banter", "Haha, that is so funny."),
+            ("Repetition", "Please stop repeating the same question."),
+        ):
+            with self.subTest(message=message):
+                history = CASES[name]["history"]
+                self.generate.reset_mock()
+                response = self.client.post("/chat", json={
+                    "mode": "quick", "message": message, "quick_history": history,
+                })
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.json()["reply"], "Provider reply.")
+                self.generate.assert_awaited_once()
+                self.assertEqual(self.generate.await_args.args[0], [
+                    *history, {"role": "user", "content": message},
+                ])
+        self.classifier.assert_not_awaited()
+
+    def test_saved_repetition_feedback_does_not_request_cross_chat_memory(self):
+        decision = route_chat(
+            mode="account", authenticated=True, message="Please stop repeating yourself.",
+        )
+        self.assertEqual(decision.intent, ChatIntent.REPLY_FEEDBACK)
+        self.assertEqual(decision.outcome, ChatOutcome.GENERATE_REPLY)
+        self.assertFalse(decision.requires_saved_context)
 
     def test_unrelated_scope_still_applies_after_supportive_history(self):
         history = CASES["Short follow-up"]["history"]

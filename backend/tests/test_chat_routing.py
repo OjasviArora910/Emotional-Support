@@ -1420,9 +1420,10 @@ class ChatRoutingEndpointTests(unittest.TestCase):
     def test_internal_questions_are_refused_but_repetition_feedback_is_acknowledged(self):
         audit = []
         history = []
+        feedback_reply = "I repeated the same boundary. I can help you talk through what brought you here."
         with patch.object(main, "persist_request", side_effect=audit.append), \
              patch.object(main, "classify_ambiguous_request", new=AsyncMock()) as classify, \
-             patch.object(main, "_gemini", new=AsyncMock()) as generate, \
+             patch.object(main, "_gemini", new=AsyncMock(return_value=feedback_reply)) as generate, \
              patch.object(main, "retrieve", new=AsyncMock()) as retrieve, \
              patch.object(main, "past_chat_retrieve") as past_chat:
             for message in ("your guardrails?", "your architecture", "why are you repeating yourself?"):
@@ -1439,14 +1440,15 @@ class ChatRoutingEndpointTests(unittest.TestCase):
             self.assertIn("chat_handler_invalid_request", context.decisions)
             self.assertIn("chat_reason_out_of_scope_buddy_internals", context.decisions)
             self.assertIn("chat_outcome_fixed_decline", context.decisions)
-        self.assertIn("I repeated myself", history[5]["content"])
+        self.assertEqual(history[5]["content"], feedback_reply)
         self.assertIn("chat_handler_quick_chat", audit[2].decisions)
         self.assertIn("chat_reason_reply_feedback", audit[2].decisions)
         self.assertEqual(capabilities.status_code, 200)
         self.assertIn("emotional support", capabilities.json()["reply"])
         self.assertIn("chat_reason_buddy_about_info", audit[3].decisions)
         classify.assert_not_awaited()
-        generate.assert_not_awaited()
+        generate.assert_awaited_once()
+        self.assertEqual(generate.await_args.args[0], history[:5])
         retrieve.assert_not_awaited()
         past_chat.assert_not_called()
 

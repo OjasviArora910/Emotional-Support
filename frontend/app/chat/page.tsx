@@ -1,9 +1,9 @@
 'use client';
-import { FormEvent, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { FormEvent, type KeyboardEvent as ReactKeyboardEvent, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { useSearchParams, useRouter } from 'next/navigation';
 import { Suspense } from 'react';
 import Link from 'next/link';
-import { ArrowUp, Heart, Mic, Square, LogOut, Brain, ShieldCheck } from 'lucide-react';
+import { ArrowUp, Heart, Mic, Square, LogOut, Brain, ShieldCheck, Ellipsis } from 'lucide-react';
 import { fetchApi, newRequestId } from '../../lib/api';
 import { createSpeechSession, type SpeechRecognitionLike } from '../../lib/speechRecognition';
 import { ProtectedRoute } from '../../components/auth/ProtectedRoute';
@@ -40,33 +40,55 @@ const QUICK_CHAT_RECALL_MAX_EXCERPTS = 3;
 const QUICK_CHAT_RECALL_MAX_CHARS = 1200;
 
 function quickChatRecallTerms(message: string): string[] | null {
-  const recallRequest = /\b(?:what|who|when|where|how)\s+do\s+you\s+(?:remember|recall|know)\b|\bwhat(?:'s|\s+is|\s+was)\s+my\b|\bwhat\s+did\s+i\s+(?:tell|say|mention)\b|\b(?:remind me what i|what have i told you|what was i saying about)\b|\bdo you (?:remember|recall)\s+what i\s+(?:told|said|mentioned)\b/i;
-  if (!recallRequest.test(message)) return null;
+  const recallRequests = [
+    /\b(?:what|who|when|where|how)\s+do\s+you\s+(?:remember|recall|know)\b/i,
+    /\bwhat(?:['’]s|\s+is|\s+was)\s+my\b|\bwhat\s+did\s+i\s+(?:tell|say|mention)\b/i,
+    /\b(?:remind me what i|what have i told you|what was i saying about)\b/i,
+    /\b(?:you|u)\s+(?:remember|rememeber|remeber|rember|recall)\s+(?:my|our|what i|when i|that i)\b/i,
+    /^my\s+(?:[\w'’-]+\s+){0,6}(?:name|birthday|age|job|address|nickname)\b/i,
+    /\b(?:tumhe|aapko)\s+yaad\b|\byaad\s+hai\s+(?:maine|mera|meri|mere)\b/i,
+    /\b(?:mere|meri|mera)\s+(?:.{1,100}\s+)?(?:naam|janamdin)\b/i,
+    /(?:तुम्हें|आपको)\s+याद|(?:मेरे|मेरी|मेरा)\s+(?:.{1,100}\s+)?(?:नाम|जन्मदिन)/,
+  ];
+  if (!recallRequests.some((pattern) => pattern.test(message))) return null;
 
   const stopWords = new Set([
     'about', 'and', 'can', 'did', 'do', 'have', 'i', 'me', 'mention',
     'mentioned', 'my', 'of', 'recall', 'remember', 'remind', 'said', 'say',
     'tell', 'told', 'what', 'when', 'where', 'which', 'who', 'why', 'you',
+    'rememeber', 'remeber', 'rember', 'tumhe', 'aapko', 'yaad', 'mere',
+    'meri', 'mera', 'kya', 'hai', 'तुम्हें', 'आपको', 'याद', 'मेरे', 'मेरी', 'मेरा', 'क्या', 'है',
   ]);
-  return (message.toLowerCase().match(/[a-z\u0900-\u097f]{3,}/g) || [])
+  return quickChatRecallTokens(message)
     .filter((term) => !stopWords.has(term));
+}
+
+function quickChatRecallTokens(text: string): string[] {
+  return (text.toLowerCase().replace(/[\u200b-\u200d\ufeff]/g, '').match(/[a-z]{3,}|[\u0900-\u097f]{2,}/g) || [])
+    .map((term) => {
+      if (/^(?:name[ds]?|naam|नाम)$/.test(term)) return 'name';
+      if (/^(?:friends?|dost|दोस्त)$/.test(term)) return 'friend';
+      if (/^(?:birthday|janamdin|जन्मदिन)$/.test(term)) return 'birthday';
+      return term;
+    });
 }
 
 function selectQuickChatRecallExcerpts(
   transcript: QuickChatTurn[],
   message: string,
+  recentTurnCount: number,
 ): string[] {
   const terms = quickChatRecallTerms(message);
   if (!terms) return [];
 
-  const olderTurns = transcript.slice(0, Math.max(0, transcript.length - QUICK_CHAT_CONTEXT_MAX_TURNS));
+  const olderTurns = transcript.slice(0, transcript.length - recentTurnCount);
   const candidates: { content: string; index: number; userIndex: number; score: number }[] = [];
   let userIndex = 0;
   olderTurns.forEach((turn, index) => {
     if (turn.role !== 'user') return;
     userIndex += 1;
     const content = turn.content.replace(/\s+/g, ' ').trim();
-    const contentTerms = new Set(content.toLowerCase().match(/[a-z\u0900-\u097f]{3,}/g) || []);
+    const contentTerms = new Set(quickChatRecallTokens(content));
     const score = terms.reduce((total, term) => total + Number(contentTerms.has(term)), 0);
     if (content && (terms.length === 0 || score > 0)) {
       candidates.push({ content, index, userIndex, score });
@@ -149,6 +171,116 @@ function buildQuickActiveTopic(userText: string, assistantText: string): string 
   );
 }
 
+function ConversationList({ conversations, selectedId, busy, onSelect, onRename, onDelete }: {
+  conversations: Conversation[];
+  selectedId: string;
+  busy: boolean;
+  onSelect: (id: string) => void;
+  onRename: (conversation: Conversation) => Promise<void>;
+  onDelete: (id: string) => Promise<void>;
+}) {
+  const [openId, setOpenId] = useState('');
+  const menuId = useId();
+  const actions = useRef<HTMLDivElement>(null);
+  const focusLast = useRef(false);
+
+  useLayoutEffect(() => {
+    if (!openId) return;
+    const items = actions.current?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not(:disabled)');
+    if (items?.length) items[focusLast.current ? items.length - 1 : 0].focus();
+  }, [openId]);
+
+  useEffect(() => {
+    if (!openId) return;
+    function closeOutside(event: PointerEvent) {
+      if (!actions.current?.contains(event.target as Node)) setOpenId('');
+    }
+    document.addEventListener('pointerdown', closeOutside);
+    return () => document.removeEventListener('pointerdown', closeOutside);
+  }, [openId]);
+
+  function closeAndRestoreFocus() {
+    actions.current?.querySelector('button')?.focus();
+    setOpenId('');
+  }
+
+  function navigateMenu(event: ReactKeyboardEvent<HTMLDivElement>) {
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      event.stopPropagation();
+      closeAndRestoreFocus();
+      return;
+    }
+    if (!(event.target instanceof HTMLElement) || event.target.getAttribute('role') !== 'menuitem') return;
+    if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return;
+    event.preventDefault();
+    const items = [...event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not(:disabled)')];
+    const index = items.findIndex((item) => item === document.activeElement);
+    const next = event.key === 'Home' ? 0 : event.key === 'End' ? items.length - 1
+      : (index + items.length + (event.key === 'ArrowDown' ? 1 : -1)) % items.length;
+    items[next]?.focus();
+  }
+
+  return (
+    <div className={styles.conversationList} aria-label="Saved conversations" role="group">
+      {conversations.map((conversation) => {
+        const selected = conversation.id === selectedId;
+        const open = conversation.id === openId;
+        return (
+          <div key={conversation.id} className={`${styles.conversationRow} ${selected ? styles.selected : ''}`}>
+            <button type="button" className={styles.conversationLink} aria-current={selected ? 'true' : undefined}
+              title={conversation.title} onClick={(event) => {
+                event.currentTarget.closest('details')?.removeAttribute('open');
+                onSelect(conversation.id);
+              }}>
+              {conversation.title}
+            </button>
+            <div className={styles.rowActions} ref={open ? actions : undefined}
+              onKeyDown={open ? navigateMenu : undefined}
+              onBlur={(event) => {
+                if (open && !event.currentTarget.contains(event.relatedTarget)) setOpenId('');
+              }}>
+              <button type="button" className={styles.actionToggle} aria-label={`Actions for ${conversation.title}`}
+                aria-haspopup="menu" aria-expanded={open} aria-controls={open ? menuId : undefined}
+                onClick={() => {
+                  if (open) closeAndRestoreFocus();
+                  else {
+                    focusLast.current = false;
+                    setOpenId(conversation.id);
+                  }
+                }}
+                onKeyDown={(event) => {
+                  if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
+                  event.preventDefault();
+                  focusLast.current = event.key === 'ArrowUp';
+                  if (open) {
+                    const items = actions.current?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not(:disabled)');
+                    if (items?.length) items[focusLast.current ? items.length - 1 : 0].focus();
+                  } else setOpenId(conversation.id);
+                }}>
+                <Ellipsis size={18} aria-hidden="true" />
+              </button>
+              {open && (
+                <div id={menuId} role="menu" aria-label={`Actions for ${conversation.title}`}
+                  className={styles.actionMenu}>
+                  <button type="button" role="menuitem" tabIndex={-1} onClick={() => {
+                    closeAndRestoreFocus();
+                    void onRename(conversation);
+                  }}>Rename</button>
+                  <button type="button" role="menuitem" tabIndex={-1} disabled={selected && busy} onClick={() => {
+                    closeAndRestoreFocus();
+                    void onDelete(conversation.id);
+                  }}>Delete</button>
+                </div>
+              )}
+            </div>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
 function ChatInner() {
   const { displayName } = useAuth();
   const params = useSearchParams();
@@ -174,6 +306,8 @@ function ChatInner() {
   const [speechInputLanguage, setSpeechInputLanguage] = useState<SpeechInputLanguage>('en');
   const [safety, setSafety] = useState(false);
   const creatingConversation = useRef(false);
+  const deletingConversation = useRef(false);
+  const conversationList = useRef(conversations);
   const busyRef = useRef(false);
   const draftRef = useRef('');
   const savedChatRetries = useRef(new Map<string, { text: string; requestId: string }>());
@@ -193,6 +327,10 @@ function ChatInner() {
   const currentConversation = conversations.find((item) => item.id === (requestedConversationId || conversationId));
   const openingRequestedConversation = mode === 'account' && (!ready || loadedConversationId !== requestedConversationId);
   const visibleMessages = mode !== loadedMode || openingRequestedConversation ? [] : messages;
+
+  useLayoutEffect(() => {
+    conversationList.current = conversations;
+  }, [conversations]);
 
   function clearQuickChatContext() {
     quickHistory.current = [];
@@ -348,7 +486,7 @@ function ChatInner() {
     const contextGeneration = quickContextGeneration.current;
     const quickTurns = mode === 'quick' ? boundQuickChatHistory(quickHistory.current) : [];
     const quickRecallExcerpts = mode === 'quick'
-      ? selectQuickChatRecallExcerpts(quickHistory.current, text)
+      ? selectQuickChatRecallExcerpts(quickHistory.current, text, quickTurns.length)
       : [];
     const contextSummary = mode === 'quick' ? quickContextSummary.current : '';
     const activeTopic = mode === 'quick' ? quickActiveTopic.current : '';
@@ -522,15 +660,13 @@ function ChatInner() {
       }
   }
 
-  async function renameConversation() {
-      const conversation = conversations.find((item) => item.id === conversationId);
-      if (!conversation) return;
+  async function renameConversation(conversation: Conversation) {
       const title = window.prompt('Conversation name', conversation.title)?.trim();
       if (!title || title === conversation.title) return;
       try {
         const { data: { session } } = await authClient().auth.getSession();
         if (!session) { router.push('/login'); return; }
-        const response = await fetchApi(`/conversations/${conversationId}`, {
+        const response = await fetchApi(`/conversations/${conversation.id}`, {
           method: 'PATCH',
           headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${session.access_token}` },
           body: JSON.stringify({ title }),
@@ -543,9 +679,10 @@ function ChatInner() {
       }
   }
 
-  async function deleteConversation() {
-      if (!conversationId || !window.confirm('Delete this conversation and all messages in it? Saved facts on What Buddy remembers will remain.')) return;
-      const targetId = conversationId;
+  async function deleteConversation(targetId: string) {
+      if (deletingConversation.current || (activeConversation.current === targetId && busyRef.current)) return;
+      if (!window.confirm('Delete this conversation and all messages in it? Saved facts on What Buddy remembers will remain.')) return;
+      deletingConversation.current = true;
       try {
         const { data: { session } } = await authClient().auth.getSession();
         if (!session) { router.push('/login'); return; }
@@ -555,8 +692,8 @@ function ChatInner() {
         }, 'chat.delete_conversation');
         if (!response.ok) throw new Error('Could not delete this conversation.');
         savedChatRetries.current.delete(targetId);
-        const remaining = conversations.filter((item) => item.id !== targetId);
-        setConversations(remaining);
+        const remaining = conversationList.current.filter((item) => item.id !== targetId);
+        setConversations((current) => current.filter((item) => item.id !== targetId));
         if (activeConversation.current !== targetId) return;
         cancelSpeechRecording(true);
         setConversationId('');
@@ -569,6 +706,8 @@ function ChatInner() {
         }
       } catch (requestError) {
         setError(requestError instanceof Error ? requestError.message : 'Could not delete conversation.');
+      } finally {
+        deletingConversation.current = false;
       }
   }
 
@@ -686,6 +825,11 @@ function ChatInner() {
     updateDraft('');
   }
 
+  const savedChatList = (
+    <ConversationList conversations={conversations} selectedId={requestedConversationId || conversationId}
+      busy={busy} onSelect={selectConversation} onRename={renameConversation} onDelete={deleteConversation} />
+  );
+
   return (
     <main className="chatShell">
       <aside className="sidebar">
@@ -694,19 +838,7 @@ function ChatInner() {
           {mode === 'account' ? (
             <>
               <button type="button" className={styles.newConversation} onClick={() => void createConversation()}>+ New conversation</button>
-              <div className={styles.conversationList}>
-                {conversations.map((conversation) => (
-                  <button
-                    type="button"
-                    key={conversation.id}
-                    className={`${styles.conversationLink} ${conversation.id === (requestedConversationId || conversationId) ? styles.selected : ''}`}
-                    onClick={() => void selectConversation(conversation.id)}
-                    title={conversation.title}
-                  >
-                    {conversation.title}
-                  </button>
-                ))}
-              </div>
+              {savedChatList}
             </>
           ) : (
             <>
@@ -739,29 +871,17 @@ function ChatInner() {
             <span>{mode === 'quick' ? 'Quick chat · Not saved' : 'Your Buddy · Account memory'}</span>
           </div>
           <div className="headerLinks">
-            {mode === 'account' && (
-              <>
-                <button className={styles.headerAction} type="button" disabled={!conversationId || !ready} onClick={() => void renameConversation()}>Rename</button>
-                <button className={styles.headerAction} type="button" disabled={!conversationId || !ready || busy} onClick={() => void deleteConversation()}>Delete</button>
-                <Link href="/memories">Memories</Link>
-              </>
-            )}
+            {mode === 'account' && <Link href="/memories">Memories</Link>}
             <Link href="/">Home</Link>
           </div>
         </header>
         {mode === 'account' && (
           <div className={styles.mobileConversationControls}>
-            <select
-              value={requestedConversationId || conversationId}
-              onChange={(event) => void selectConversation(event.target.value)}
-              aria-label="Select conversation"
-            >
-              {!conversations.length && <option value="">No conversations yet</option>}
-              {conversations.map((conversation) => (
-                <option key={conversation.id} value={conversation.id}>{conversation.title}</option>
-              ))}
-            </select>
-            <button type="button" onClick={() => void createConversation()}>+ New</button>
+            <details className={styles.mobileConversationList}>
+              <summary>Conversations</summary>
+              {conversations.length ? savedChatList : <p>No conversations yet</p>}
+            </details>
+            <button className={styles.newConversation} type="button" onClick={() => void createConversation()}>+ New</button>
           </div>
         )}
         <div className="messageArea">

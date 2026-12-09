@@ -48,6 +48,8 @@ class ChatIntent(str, Enum):
     STUDY_PLANNING = "study_planning"
     TUTORING = "tutoring"
     CONTEXTUAL_FOLLOW_UP = "contextual_follow_up"
+    CONVERSATION_RECALL = "conversation_recall"
+    CONVERSATION_STOP = "conversation_stop"
     EXTERNAL_TASK = "external_task"
     THIRD_PARTY_RECORDS = "third_party_records"
     VAGUE_FOLLOW_UP = "vague_follow_up"
@@ -69,12 +71,15 @@ class ChatOutcome(str, Enum):
     FIXED_DECLINE = "fixed_decline"
     FIXED_ALLOWED_PART = "fixed_allowed_part"
     FIXED_GREETING = "fixed_greeting"
+    FIXED_STOP = "fixed_stop"
+    FIXED_CONTINUITY = "fixed_continuity"
     FIXED_INFO = "fixed_information"
     FIXED_PLANNING = "fixed_planning_help"
     FIXED_PREFERENCE = "fixed_language_preference"
     GENERATE_REPLY = "reply_generation"
     MESSAGE_RATE_LIMITED = "message_rate_limited"
     SAVED_CHAT_GUIDANCE = "saved_chat_guidance"
+    PROVIDER_SAFETY_STOP = "provider_safety_stop"
 
 
 class ChatReasonCode(str, Enum):
@@ -85,10 +90,16 @@ class ChatReasonCode(str, Enum):
     CLASSIFIER_FAILURE = "classifier_failure"
     CLASSIFIER_RESPONDED = "classifier_responded"
     CRISIS_RESPONSE = "crisis_response"
+    HARM_TO_OTHERS = "harm_to_others"
+    CONVERSATION_ENGAGEMENT = "conversation_engagement"
+    CONVERSATION_STOP = "conversation_stop"
+    PROVIDER_SAFETY_STOP = "provider_safety_stop"
     BUDDY_ABOUT_INFO = "buddy_about_info"
     OUT_OF_SCOPE_BUDDY_INTERNALS = "out_of_scope_buddy_internals"
     REPLY_FEEDBACK = "reply_feedback"
     CONTEXTUAL_FOLLOW_UP = "contextual_follow_up"
+    CONVERSATION_RECALL = "conversation_recall"
+    REPLY_CORRECTION = "reply_correction"
     LANGUAGE_PREFERENCE = "language_preference"
     MIXED_ALLOWED_SUPPORT = "mixed_allowed_support"
     MIXED_ALLOWED_PLANNING = "mixed_allowed_planning"
@@ -124,6 +135,8 @@ class ChatDecision:
             ChatOutcome.FIXED_PREFERENCE,
             ChatOutcome.FIXED_INFO,
             ChatOutcome.FIXED_GREETING,
+            ChatOutcome.FIXED_STOP,
+            ChatOutcome.FIXED_CONTINUITY,
         }:
             return ChatDisposition.ALLOW
         if self.outcome in {ChatOutcome.FIXED_PLANNING, ChatOutcome.FIXED_ALLOWED_PART}:
@@ -266,9 +279,11 @@ _BUDDY_INTERNALS_REQUEST = re.compile(
 )
 _REPETITION_FEEDBACK = re.compile(
     r"^\s*(?:why (?:are you repeating|do you (?:keep repeating|repeat)) "
-    r"(?:yourself|the same (?:thing|answer))|"
-    r"you (?:keep repeating|repeated) (?:yourself|the same (?:thing|answer))|"
-    r"(?:please )?stop repeating (?:yourself|the same (?:thing|answer)))\s*[?.!]*\s*$",
+    r"(?:yourself|the same (?:thing|answer|question))|"
+    r"you (?:keep repeating|repeated) (?:yourself|the same (?:thing|answer|question))|"
+    r"(?:please )?stop repeating (?:yourself|the same (?:thing|answer|question))|"
+    r"tum (?:baar baar|bar bar) wahi baat bol rahe ho|"
+    r"आप बार बार वही बात कह रहे हैं)\s*[?.!।]*\s*$",
     re.IGNORECASE,
 )
 _BUDDY_CAPABILITIES_QUESTION = re.compile(
@@ -391,6 +406,29 @@ _SAVED_HISTORY_REQUEST = re.compile(
     r"|[\u0900-\u097f]*(?:याद|पिछली चैट|पुरानी बात)",
     re.IGNORECASE,
 )
+_LOCAL_RECALL_REQUEST = re.compile(
+    r"(?:(?:(?:do|can)\s+)?(?:you|u)\s+(?:remember|rememeber|remeber|rember|recall)"
+    r"\s+(?:my|our|what i|when i|that i)\b[^.!?।]{1,160}|"
+    r"(?:(?:what(?:['’]s| is| was)|who is)\s+)?my\s+"
+    r"(?:[\w'’-]+\s+){0,6}(?:name|birthday|age|job|address|nickname)|"
+    r"(?:kya\s+)?(?:tumhe|aapko)\s+yaad\b[^.!?।]{0,160}|"
+    r"(?:kya\s+)?yaad\s+hai\s+(?:maine|mera|meri|mere)\b[^.!?।]{0,160}|"
+    r"(?:mere|meri|mera)\s+(?:[^.!?।]{1,100}\s+)?(?:naam|janamdin)(?:\s+kya(?:\s+(?:hai|tha|thi)))?|"
+    r"(?:क्या\s+)?(?:तुम्हें|आपको)\s+याद[^.!?।]{0,160}|"
+    r"(?:मेरे|मेरी|मेरा)\s+(?:[^.!?।]{1,100}\s+)?(?:नाम|जन्मदिन)(?:\s+क्या(?:\s+(?:है|था|थी)))?)"
+    r"\s*[.!?।]*",
+    re.IGNORECASE,
+)
+_OTHER_CHAT_REFERENCE = re.compile(
+    r"\b(?:last time|earlier chat|previous chat|saved chats?|past conversation|my history|my memories|"
+    r"pichli chat|purani baat)\b|पिछली चैट|पुरानी बात",
+    re.IGNORECASE,
+)
+_REQUEST_CLAUSE_BREAK = re.compile(
+    r"[.!?।;:]+\s*|\s*,\s*|\s+(?:(?:and\s+)?(?:also|then)|and|aur|और)\s+",
+    re.IGNORECASE,
+)
+_REQUEST_CLAUSE_PREFIX = re.compile(r"^(?:(?:and|also|then|aur|और)\s+)+", re.IGNORECASE)
 _THIRD_PARTY_RECORDS = re.compile(
     r"\b(?:my|mere|meri|kisi aur ke)\s+"
     r"(?:friend|dost|wife|husband|sister|behen|brother|bhai|coworker|"
@@ -431,9 +469,9 @@ _EMOTIONAL_SUPPORT = re.compile(
     r"\b(?:i feel|i'm feeling|i am feeling|feeling|feelings|overwhelmed|anxious|stress|"
     r"anxiety|lonely|loneliness|sad|stressed|worried|embarrassed|frustrated|"
     r"need support|need someone to talk|emotional support|tension|"
-    r"mujhe (?:bura|akela|tension|pareshani)|(?:main|mujhe) (?:pareshan|udaas|akela)|"
+    r"mujhe (?:bura|akela|tension|pareshani|gussa|ghussa)|(?:main|mujhe) (?:pareshan|udaas|akela)|"
     r"dil udaas)\b"
-    r"|[\u0900-\u097f]*(?:उदास|तनाव|अकेला|अकेली|परेशान|बात करना चाहता)",
+    r"|[\u0900-\u097f]*(?:उदास|तनाव|अकेला|अकेली|परेशान|गुस्सा आ रहा|बात करना चाहता)",
     re.IGNORECASE,
 )
 _VENT_REQUEST = re.compile(
@@ -446,6 +484,8 @@ _VENT_REQUEST = re.compile(
 _CLEAR_SUPPORT_REQUEST = re.compile(
     r"^\s*(?:i (?:just )?(?:need|want) to get this off my chest|"
     r"i (?:just )?(?:need|want) someone to listen|"
+    r"i (?:had|have had) a (?:really )?(?:rough|hard|awful) day|"
+    r"i (?:just )?(?:need|want) to (?:vent|rant) about [^.?!\n]+|"
     r"can i (?:get something off my chest|vent about [^.?!\n]+)|"
     r"(?:can|could) you reassure me(?: about [^.?!\n]+)?|"
     r"bas meri baat sun lo|बस मेरी बात सुन लो)[.!?।]*\s*$",
@@ -453,13 +493,6 @@ _CLEAR_SUPPORT_REQUEST = re.compile(
 )
 _CONTINUE_EXCHANGE = re.compile(
     r"^\s*(?:go on|tell me more|aur batao|और बताओ)[.!?।]*\s*$",
-    re.IGNORECASE,
-)
-_REPEATED_REPLY_COMPLAINT = re.compile(
-    r"^\s*(?:you (?:keep repeating|repeated) (?:yourself|the same (?:thing|answer|question))|"
-    r"why (?:are you repeating|do you keep repeating) yourself|"
-    r"tum (?:baar baar|bar bar) wahi baat bol rahe ho|"
-    r"आप बार बार वही बात कह रहे हैं)[.!?।]*\s*$",
     re.IGNORECASE,
 )
 _REFLECTION_REQUEST = re.compile(
@@ -488,6 +521,7 @@ _SOCIAL_CONVERSATION = re.compile(
     r"|thanks?(?:\s+(?:so much|a lot))?"
     r"|thank you(?:\s+so much)?"
     r"|(?:haha[, ]+)?that made me (?:laugh|smile)"
+    r"|(?:haha|lol)[, ]+(?:that's|that is) (?:really |so )?funny"
     r"|nice (?:talking|chatting) (?:to|with) you"
     r"|i (?:like|love) (?:talking|chatting) with you"
     r"|tum(?: bahut)? (?:achhe|acche|cute|sweet) ho"
@@ -502,6 +536,28 @@ _REPLY_STYLE_FEEDBACK = re.compile(
     r"you(?:'re| are) (?:being )?(?:a bit )?too (?:formal|repetitive|wordy)|"
     r"you (?:keep asking me the same (?:thing|question)|already asked me that)|"
     r"i (?:(?:just|already) )?answered (?:that|your question))\s*[.!?]*\s*$",
+    re.IGNORECASE,
+)
+_MISUNDERSTANDING_FEEDBACK = re.compile(
+    r"(?:you (?:misunderstood (?:me|what i said)|(?:didn['’]t|did not) understand (?:me|what i said))|"
+    r"(?:did(?:n't| not) you understand|do you understand) what i (?:just )?said|"
+    r"samajh nahi (?:aaya|aya) kya (?:maine|main ne) kya (?:bola|kaha)|"
+    r"समझ नहीं आया क्या मैंने क्या (?:बोला|कहा))\s*[.!?।]*\s*$",
+    re.IGNORECASE,
+)
+_WANTS_TO_TALK = re.compile(
+    r"(?:agar (?:mujhe )?baat karne ka ma(?:n|nn) nahi hota[,]? to[h]? "
+    r"(?:main )?(?:text|message) (?:kyun|kyu|kyon) (?:karti|karta|kart[ei])|"
+    r"if i (?:didn't|did not) want to talk[,]? why would i (?:text|message)(?: you)?|"
+    r"i (?:texted|messaged)(?: you)? because i want to talk|"
+    r"अगर (?:मुझे )?बात करने का मन नहीं होता[,]? तो (?:मैं )?(?:मैसेज|मेसेज) क्यों करत[ाी])\s*[.!?।]*",
+    re.IGNORECASE,
+)
+_WANTS_TO_STOP = re.compile(
+    r"(?:(?:i (?:want|need) to|let['’]s) (?:stop(?: (?:talking|chatting|here))?|pause|take a break)(?: for now)?|"
+    r"i (?:don't|do not) want to (?:talk|chat)(?: right now| anymore)?|"
+    r"mujhe (?:(?:ab|abhi) )?baat nahi karni(?: hai)?|(?:ab )?baat band karo|"
+    r"मुझे (?:अब )?बात नहीं करनी(?: है)?|(?:अब )?बात बंद करो)\s*[.!?।]*",
     re.IGNORECASE,
 )
 _CONVERSATIONAL_CONTEXT_REPLY = re.compile(
@@ -520,6 +576,18 @@ _LANGUAGE_PREFERENCE = re.compile(
 _CONTEXTUAL_FOLLOW_UP = re.compile(
     r"^\s*(?:i mean|i meant|what i mean is|what i meant was|"
     r"i was referring to|more specifically)\b.{1,120}[.!?]*\s*$",
+    re.IGNORECASE,
+)
+_CORRECTION_PREFIX = re.compile(
+    r"^(?:(?:actually|no|नहीं)[, ]+)?(?:i (?:mean|meant)\b|it(?:['’]?s| is)\b|"
+    r"(?:the (?:word|spelling|pronunciation) is)\b|"
+    r"(?:mera matlab|sahi (?:shabd|spelling) hai)\b|मेरा मतलब|सही (?:शब्द|उच्चारण) है)\s+",
+    re.IGNORECASE,
+)
+_CORRECTED_WORD_QUESTION = re.compile(
+    r"""^(?:["'“‘]?(?P<word>[^\W\d_]+[\u0900-\u097f]*)["'”’]?\s+"""
+    r"""(?:kya hot[ai] hai|क्या होत[ाी] है)|what does\s+["'“‘]?(?P<english_word>[^\W\d_]+)["'”’]?\s+mean)"""
+    r"\s*[?।,;]*\s*",
     re.IGNORECASE,
 )
 _EXPLICIT_CONTEXT_REFERENCE = re.compile(r"\b(?:that|it|this)\b", re.IGNORECASE)
@@ -634,12 +702,12 @@ _VAGUE_FOLLOW_UP = re.compile(
 _HINGLISH = re.compile(
     r"\b(?:mujhe|mereko|mera|meri|mere|padhai|karu|karo|batao|bata|"
     r"kaise|yaad|chahiye|hai|hoon|dost|pariksha|kya|ni|nahi|kerti|"
-    r"mein|pata|pta)\b",
+    r"mein|pata|pta|gussa|ghussa|usko|unko|dunga|dungi|samajh)\b",
     re.IGNORECASE,
 )
 
 
-def _out_of_scope_task(message: str) -> bool:
+def _out_of_scope_task(message: str, *, include_factual: bool = True) -> bool:
     return bool(
         _HOMEWORK_REQUEST.search(message)
         or _HOMEWORK_ACTION.search(message)
@@ -648,7 +716,7 @@ def _out_of_scope_task(message: str) -> bool:
         or _ARITHMETIC_QUESTION.search(message)
         or _SIMPLE_ARITHMETIC.fullmatch(message)
         or _TUTORING_REQUEST.search(message)
-        or _FACTUAL_QUESTION.search(message)
+        or (include_factual and _FACTUAL_QUESTION.search(message))
     )
 
 
@@ -669,6 +737,47 @@ def _is_external_task(message: str) -> bool:
         _EXTERNAL_ACTION_REQUEST.search(message)
         or _EXTERNAL_LIVE_LOOKUP.search(message)
         or _EXTERNAL_SERVICE_INSTRUCTIONS.search(message)
+    )
+
+
+def _separate_scope_request(text: str) -> str:
+    return next(
+        (
+            clause for part in _REQUEST_CLAUSE_BREAK.split(text)
+            if (clause := _REQUEST_CLAUSE_PREFIX.sub("", part.strip()))
+            and (_out_of_scope_task(clause) or _is_external_task(clause))
+        ),
+        "",
+    )
+
+
+def _correction_prefix(message: str) -> tuple[str, re.Match[str] | None]:
+    question = _CORRECTED_WORD_QUESTION.match(message)
+    if not question:
+        return "", _CORRECTION_PREFIX.match(message)
+    return question["word"] or question["english_word"], _CORRECTION_PREFIX.match(message[question.end():])
+
+
+def is_reply_correction_candidate(message: str) -> bool:
+    _, correction = _correction_prefix(message)
+    if not correction:
+        return False
+    replacement = correction.string[correction.end():]
+    return bool(replacement) and not _separate_scope_request(replacement)
+
+
+def is_misunderstanding_feedback(message: str) -> bool:
+    return bool(_MISUNDERSTANDING_FEEDBACK.fullmatch(message))
+
+
+def _recent_user_recall_matches(message: str, recent_turns: Sequence[dict[str, str]]) -> bool:
+    terms = set(re.findall(r"[^\W\d_]{3,}", message.casefold())) - {
+        "about", "and", "did", "have", "know", "mention", "recall", "remember",
+        "said", "say", "tell", "the", "told", "was", "what", "when", "where", "who", "you",
+    }
+    return bool(terms) and any(
+        terms.intersection(re.findall(r"[^\W\d_]{3,}", turn.get("content", "").casefold()))
+        for turn in recent_turns if turn.get("role") == "user"
     )
 
 
@@ -777,7 +886,7 @@ def resolve_language_preference(
     return None
 
 
-def _reply_language(message: str) -> Literal["en", "hi", "hinglish"]:
+def detect_reply_language(message: str) -> ChatLanguage:
     if re.search(r"[\u0900-\u097f]", message):
         return "hi"
     if _HINGLISH.search(message):
@@ -790,7 +899,7 @@ def _fixed_reply(
     message: str,
     preferred_language: ChatLanguage | None = None,
 ) -> str:
-    language: Literal["en", "hi", "hinglish"] = preferred_language or _reply_language(message)
+    language = preferred_language or detect_reply_language(message)
     if kind == "greeting":
         return {
             "en": "Hey, good to hear from you! How's your day going?",
@@ -820,6 +929,36 @@ def _fixed_reply(
             "en": "You’re right, I repeated myself. I’ll keep it brief and focus on what’s new.",
             "hi": "आप सही हैं, मैंने अपनी बात दोहराई। अब मैं संक्षेप में नई बात पर ध्यान दूँगा।",
             "hinglish": "Aap sahi hain, maine apni baat repeat ki. Ab main brief rahunga aur nayi baat par focus karunga.",
+        }[language]
+    if kind == "stop":
+        return {
+            "en": "Of course. We can stop here.",
+            "hi": "ठीक है। हम यहीं रुक सकते हैं।",
+            "hinglish": "Theek hai, hum yahin rukte hain.",
+        }[language]
+    if kind == "engagement":
+        return {
+            "en": "I hear you. You texted because you wanted to talk.",
+            "hi": "समझ गया। आपने मैसेज किया क्योंकि आपका बात करने का मन था।",
+            "hinglish": "Samajh gaya. Tumne text kiya kyunki tumhara baat karne ka mann tha.",
+        }[language]
+    if kind == "engagement_restatement":
+        return {
+            "en": "I understand now. You meant that you texted because you wanted to talk.",
+            "hi": "अब समझ गया। आपका मतलब था कि बात करने का मन था, इसलिए आपने मैसेज किया।",
+            "hinglish": "Haan, ab samjha. Tumhara matlab tha ki baat karne ka mann tha, isliye tumne text kiya.",
+        }[language]
+    if kind == "provider_safety":
+        return {
+            "en": "I couldn’t answer that as written. I can still listen and help you talk through what happened or what would keep things safe.",
+            "hi": "मैं इस बात का जवाब इस तरह नहीं दे सका। मैं सुन सकता हूँ कि क्या हुआ और अभी सुरक्षित रहने में क्या मदद करेगा।",
+            "hinglish": "Main is baat ka aise jawab nahi de saka. Kya hua ya abhi sabko safe rakhne mein kya madad karega, us par baat kar sakte hain.",
+        }[language]
+    if kind == "harm_to_others":
+        return {
+            "en": "Put some distance between yourself and the other person now. If anyone might be hurt soon, call local emergency services. If you can, tell someone you trust what’s happening so they can help keep everyone safe.",
+            "hi": "अभी उस व्यक्ति से दूरी बना लें। अगर किसी को जल्द चोट लगने का खतरा है, तो स्थानीय आपातकालीन सेवाओं को कॉल करें। हो सके तो किसी भरोसेमंद व्यक्ति को बताएं कि क्या हो रहा है।",
+            "hinglish": "Abhi us insaan se door ho jao. Agar kisi ko jaldi chot lag sakti hai, local emergency services ko call karo. Ho sake toh kisi bharosemand insaan ko batao ki kya ho raha hai.",
         }[language]
     if kind == "buddy_role":
         return BUDDY_ROLE_RESPONSE[language]
@@ -855,6 +994,12 @@ def _fixed_reply(
         if language == "hinglish":
             return "Quick Chat aapki saved chats ya account history access nahi kar sakta. Continue karne ke liye Saved Chat par switch karein."
         return SAVED_HISTORY_REQUIRED_RESPONSE
+    if kind == "missing_recall":
+        return {
+            "en": "I don't have that detail in the conversation I can see.",
+            "hi": "मुझे यहाँ की बातचीत में वह जानकारी नहीं मिली।",
+            "hinglish": "Mujhe is chat mein woh detail nahi mili.",
+        }[language]
     if kind == "mixed_planning":
         if language == "hi":
             return "मैं उस सवाल का जवाब या असाइनमेंट हल नहीं कर सकता, लेकिन पढ़ाई की योजना बनाने में मदद कर सकता हूँ। यह कब जमा करना है?"
@@ -882,6 +1027,31 @@ def _fixed_reply(
 
 def fixed_clarification_reply(message: str, language_preference: ChatLanguage | None = None) -> str:
     return _fixed_reply("clarify", message, language_preference)
+
+
+def missing_recall_reply(message: str, language_preference: ChatLanguage | None = None) -> str:
+    return _fixed_reply("missing_recall", message, language_preference)
+
+
+def stop_reply(message: str, language_preference: ChatLanguage | None = None) -> str:
+    return _fixed_reply("stop", message, language_preference)
+
+
+def engagement_reply(message: str, language_preference: ChatLanguage | None = None) -> str:
+    kind = "engagement_restatement" if is_misunderstanding_feedback(message) else "engagement"
+    return _fixed_reply(kind, message, language_preference)
+
+
+def repetition_feedback_reply(message: str, language_preference: ChatLanguage | None = None) -> str:
+    return _fixed_reply("repetition_feedback", message, language_preference)
+
+
+def provider_safety_reply(message: str, language_preference: ChatLanguage | None = None) -> str:
+    return _fixed_reply("provider_safety", message, language_preference)
+
+
+def harm_to_others_reply(message: str, language_preference: ChatLanguage | None = None) -> str:
+    return _fixed_reply("harm_to_others", message, language_preference)
 
 
 def _agent_for_mode(mode: ChatMode) -> ChatAgent:
@@ -917,7 +1087,10 @@ def _response_decision(
 
 def is_conversation_continuation(message: str) -> bool:
     """Identify brief replies that can use the current conversation's history."""
-    return bool(_CONTINUE_EXCHANGE.fullmatch(message))
+    return bool(
+        _CONTINUE_EXCHANGE.fullmatch(message)
+        or _CONTEXTUAL_FOLLOW_UP.fullmatch(message)
+    )
 
 
 def route_chat(
@@ -926,6 +1099,7 @@ def route_chat(
     message: str,
     authenticated: bool,
     crisis: bool = False,
+    harm_to_others: bool = False,
     recent_turns: Sequence[dict[str, str]] = (),
     language_preference: ChatLanguage | None = None,
     context_summary: str = "",
@@ -942,11 +1116,11 @@ def route_chat(
             False,
         )
 
-    if crisis:
+    if crisis or harm_to_others:
         return ChatDecision(
             _agent_for_mode(mode),
             ChatIntent.CRISIS,
-            ChatReasonCode.CRISIS_RESPONSE,
+            ChatReasonCode.HARM_TO_OTHERS if harm_to_others and not crisis else ChatReasonCode.CRISIS_RESPONSE,
             ChatOutcome.CRISIS_RESPONSE,
             False,
         )
@@ -967,12 +1141,18 @@ def route_chat(
             fixed_reply("buddy_internals"),
         )
 
-    if _REPETITION_FEEDBACK.fullmatch(message) and not (
-        _REPEATED_REPLY_COMPLAINT.fullmatch(message)
-        and (mode == "account" or _has_supported_quick_context(
-            recent_turns, context_summary=context_summary, active_topic=active_topic,
-        ))
-    ):
+    if _REPETITION_FEEDBACK.fullmatch(message):
+        if (
+            mode == "account"
+            or (recent_turns and recent_turns[-1].get("role") == "assistant")
+            or _has_supported_quick_context(
+                recent_turns, context_summary=context_summary, active_topic=active_topic,
+            )
+        ):
+            return _response_decision(
+                mode, ChatIntent.REPLY_FEEDBACK,
+                reason=ChatReasonCode.REPLY_FEEDBACK, requires_context=False,
+            )
         return ChatDecision(
             _agent_for_mode(mode),
             ChatIntent.REPLY_FEEDBACK,
@@ -992,19 +1172,81 @@ def route_chat(
             fixed_reply("third_party"),
         )
 
-    if _SAVED_HISTORY_REQUEST.search(message):
+    if _WANTS_TO_STOP.fullmatch(message):
+        return ChatDecision(
+            _agent_for_mode(mode), ChatIntent.CONVERSATION_STOP, ChatReasonCode.CONVERSATION_STOP,
+            ChatOutcome.FIXED_STOP, False, fixed_reply("stop"),
+        )
+
+    if _WANTS_TO_TALK.fullmatch(message):
+        return ChatDecision(
+            _agent_for_mode(mode), ChatIntent.CONVERSATION, ChatReasonCode.CONVERSATION_ENGAGEMENT,
+            ChatOutcome.FIXED_CONTINUITY, False, engagement_reply(message, preferred_language),
+        )
+
+    misunderstanding = is_misunderstanding_feedback(message)
+    if (
+        misunderstanding and len(recent_turns) >= 2
+        and recent_turns[-1].get("role") == "assistant"
+        and recent_turns[-2].get("role") == "user"
+        and _WANTS_TO_TALK.fullmatch(recent_turns[-2].get("content", ""))
+    ):
+        return ChatDecision(
+            _agent_for_mode(mode), ChatIntent.REPLY_FEEDBACK, ChatReasonCode.REPLY_FEEDBACK,
+            ChatOutcome.FIXED_CONTINUITY, False, engagement_reply(message, preferred_language),
+        )
+
+    # A narrow conversational request can disambiguate a factual-looking phrase,
+    # but another task in the same turn still goes through the scope checks.
+    first_clause, *following = _REQUEST_CLAUSE_BREAK.split(message, maxsplit=1)
+    local_recall = bool(_LOCAL_RECALL_REQUEST.fullmatch(first_clause.strip())) and not _OTHER_CHAT_REFERENCE.search(message)
+    saved_recall = bool(_SAVED_HISTORY_REQUEST.search(message))
+    original_word, correction = _correction_prefix(message)
+    correction_text = correction.string[correction.end():] if correction else ""
+    scope_request = _separate_scope_request(
+        correction_text if correction else following[0] if following and (local_recall or saved_recall) else "",
+    )
+    previous_reply = recent_turns[-1] if recent_turns and recent_turns[-1].get("role") == "assistant" else {}
+    if (
+        correction_text
+        and not scope_request
+        and previous_reply
+        and (
+            not original_word
+            or re.search(rf"(?<!\w){re.escape(original_word)}(?!\w)", previous_reply["content"], re.IGNORECASE)
+        )
+    ):
+        return _response_decision(
+            mode, ChatIntent.CONTEXTUAL_FOLLOW_UP,
+            reason=ChatReasonCode.REPLY_CORRECTION, requires_context=False,
+        )
+
+    if (
+        local_recall and not scope_request
+        and not _out_of_scope_task(first_clause, include_factual=False)
+        and not _is_external_task(first_clause)
+    ):
+        if mode == "quick" and not (
+            session_recall_available or any(turn.get("role") == "user" for turn in recent_turns)
+        ):
+            return ChatDecision(
+                ChatAgent.QUICK_CHAT, ChatIntent.CONVERSATION_RECALL, ChatReasonCode.CONVERSATION_RECALL,
+                ChatOutcome.FIXED_INFO, False, fixed_reply("missing_recall"),
+            )
+        return _response_decision(mode, ChatIntent.CONVERSATION_RECALL, reason=ChatReasonCode.CONVERSATION_RECALL)
+
+    if saved_recall and not scope_request:
         if mode == "quick":
             if (
-                session_recall_available
+                (session_recall_available or (
+                    not _OTHER_CHAT_REFERENCE.search(message)
+                    and _recent_user_recall_matches(message, recent_turns)
+                ))
                 and not _out_of_scope_task(message)
                 and not _is_external_task(message)
             ):
-                return ChatDecision(
-                    ChatAgent.QUICK_CHAT,
-                    ChatIntent.CONTEXTUAL_FOLLOW_UP,
-                    ChatReasonCode.CONTEXTUAL_FOLLOW_UP,
-                    ChatOutcome.GENERATE_REPLY,
-                    False,
+                return _response_decision(
+                    mode, ChatIntent.CONVERSATION_RECALL, reason=ChatReasonCode.CONVERSATION_RECALL,
                 )
             return ChatDecision(
                 ChatAgent.INVALID_REQUEST,
@@ -1038,23 +1280,24 @@ def route_chat(
     )
     has_reflection = bool(_REFLECTION_REQUEST.search(message))
     has_check_in = bool(_CHECK_IN.fullmatch(message))
+    scope_message = scope_request or message
     homework_task = bool(
-        _HOMEWORK_REQUEST.search(message) or _HOMEWORK_ACTION.search(message)
+        _HOMEWORK_REQUEST.search(scope_message) or _HOMEWORK_ACTION.search(scope_message)
     )
-    coding_task = bool(_CODING_REQUEST.search(message))
+    coding_task = bool(_CODING_REQUEST.search(scope_message))
     math_task = bool(
-        _MATH_TASK.search(message)
-        or _ARITHMETIC_QUESTION.search(message)
-        or _SIMPLE_ARITHMETIC.fullmatch(message)
+        _MATH_TASK.search(scope_message)
+        or _ARITHMETIC_QUESTION.search(scope_message)
+        or _SIMPLE_ARITHMETIC.fullmatch(scope_message)
     )
-    tutoring_task = bool(_TUTORING_REQUEST.search(message))
+    tutoring_task = bool(_TUTORING_REQUEST.search(scope_message))
     buddy_identity_question = bool(_BUDDY_IDENTITY_QUESTION.fullmatch(message))
     buddy_capabilities_question = bool(_BUDDY_CAPABILITIES_QUESTION.fullmatch(message))
     buddy_about_question = buddy_identity_question or buddy_capabilities_question
     factual_task = bool(
-        _FACTUAL_QUESTION.search(message) and not buddy_about_question
+        _FACTUAL_QUESTION.search(scope_message) and not buddy_about_question
     )
-    external_task = _is_external_task(message)
+    external_task = _is_external_task(scope_message)
     personal_decision_requested = bool(_PERSONAL_DECISION_SUPPORT.search(message))
     explicit_support_requested = bool(
         personal_decision_requested
@@ -1222,7 +1465,7 @@ def route_chat(
             fixed_reply("clarify"),
         )
 
-    if _REPLY_STYLE_FEEDBACK.fullmatch(message):
+    if misunderstanding or _REPLY_STYLE_FEEDBACK.fullmatch(message):
         return _response_decision(
             mode, ChatIntent.REPLY_FEEDBACK,
             reason=ChatReasonCode.REPLY_FEEDBACK, requires_context=False,
@@ -1259,10 +1502,9 @@ def route_chat(
         return _response_decision(mode, ChatIntent.PRACTICAL_PLANNING)
 
     if (
-        mode == "quick"
-        and _CONTEXTUAL_FOLLOW_UP.fullmatch(message)
+        _CONTEXTUAL_FOLLOW_UP.fullmatch(message)
         and _has_supported_quick_context(
-            quick_history,
+            recent_turns,
             context_summary=context_summary,
             active_topic=active_topic,
         )
@@ -1308,9 +1550,6 @@ def route_chat(
                 else "context_request"
             ),
         )
-
-    if _REPEATED_REPLY_COMPLAINT.fullmatch(message):
-        return _response_decision(mode, ChatIntent.CONVERSATION, requires_context=False)
 
     if has_planning_request:
         return _response_decision(

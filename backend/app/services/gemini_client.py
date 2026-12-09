@@ -23,10 +23,50 @@ _PURPOSE_KEYS = {
 }
 _MODEL_PATTERN = re.compile(r"[A-Za-z0-9._-]+\Z")
 DEFAULT_DAILY_CALL_LIMIT = 1000
+_PROMPT_SAFETY_REASONS = {"SAFETY", "BLOCKLIST", "PROHIBITED_CONTENT", "IMAGE_SAFETY"}
+_CANDIDATE_SAFETY_REASONS = _PROMPT_SAFETY_REASONS | {"SPII"}
+_SAFETY_STOP_CODES = {f"prompt_{reason.lower()}" for reason in _PROMPT_SAFETY_REASONS} | {
+    f"candidate_{reason.lower()}" for reason in _CANDIDATE_SAFETY_REASONS
+}
 
 
 class GeminiDailyCallLimitExceeded(RuntimeError):
     """Raised when the process-local UTC-day provider-call budget is exhausted."""
+
+
+class GeminiSafetyStop(ValueError):
+    """A structured safety stop without provider text or user content."""
+
+    def __init__(self, reason_code: str) -> None:
+        self.reason_code = reason_code if reason_code in _SAFETY_STOP_CODES else "unspecified"
+        super().__init__(self.reason_code)
+
+
+def _safety_stop(body: dict) -> str | None:
+    feedback = body.get("promptFeedback")
+    reason = feedback.get("blockReason") if isinstance(feedback, dict) else None
+    if isinstance(reason, str) and reason in _PROMPT_SAFETY_REASONS:
+        return f"prompt_{reason.lower()}"
+    candidates = body.get("candidates")
+    if isinstance(candidates, list) and candidates and isinstance(candidates[0], dict):
+        reason = candidates[0].get("finishReason")
+        if isinstance(reason, str) and reason in _CANDIDATE_SAFETY_REASONS:
+            return f"candidate_{reason.lower()}"
+    return None
+
+
+def chat_reply_text(body: dict) -> str:
+    candidates = body.get("candidates")
+    if not isinstance(candidates, list) or not candidates or not isinstance(candidates[0], dict):
+        return ""
+    content = candidates[0].get("content")
+    parts = content.get("parts") if isinstance(content, dict) else None
+    if not isinstance(parts, list):
+        return ""
+    return "".join(
+        part["text"] for part in parts
+        if isinstance(part, dict) and isinstance(part.get("text"), str)
+    ).strip()
 
 
 class DailyProviderCallLimiter:
@@ -138,13 +178,24 @@ async def post_json(
             record_gemini_operation(operation, model, "invalid_response", getattr(response, "status_code", None), None, int((time.monotonic() - started) * 1000), purpose=purpose)
             raise ValueError("Gemini returned an invalid response.")
         usage = body.get("usageMetadata")
+        safety_stop = _safety_stop(body) if operation == "generateContent" else None
+        outcome = "success"
+        if safety_stop:
+            outcome = "safety_stop"
+        elif purpose == "chat" and operation == "generateContent" and not chat_reply_text(body):
+            outcome = "empty_response"
         record_gemini_operation(
-            operation, model, "success", getattr(response, "status_code", None),
+            operation, model, outcome, getattr(response, "status_code", None),
             usage if isinstance(usage, dict) else None,
             int((time.monotonic() - started) * 1000),
             purpose=purpose,
         )
+        if safety_stop:
+            raise GeminiSafetyStop(safety_stop)
         return response
+    except httpx.TimeoutException:
+        record_gemini_operation(operation, model, "timeout", None, None, int((time.monotonic() - started) * 1000), purpose=purpose)
+        raise
     except httpx.HTTPStatusError as exc:
         record_gemini_operation(operation, model, "provider_error", exc.response.status_code, None, int((time.monotonic() - started) * 1000), purpose=purpose)
         raise

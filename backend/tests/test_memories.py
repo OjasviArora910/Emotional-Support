@@ -120,7 +120,7 @@ class MemoryAndIsolationTests(unittest.TestCase):
                 self.statement = statement
                 return [memory]
         db = Db()
-        result = main._retrieve(db, user, "Please be concise")
+        result = memory_service.lexical_retrieve(db, user, "Please be concise")
         sql = str(db.statement.compile(dialect=postgresql.dialect()))
         self.assertEqual(result, [memory])
         self.assertIn("memories.user_id", sql)
