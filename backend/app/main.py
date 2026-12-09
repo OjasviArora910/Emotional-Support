@@ -1,17 +1,19 @@
-﻿"""Buddy API. Internal prototype; not a clinical or crisis service."""
+"""Buddy API. Internal prototype; not a clinical or crisis service."""
 import json, os, re, uuid, time, threading, logging
-from collections import defaultdict, deque
+from collections import OrderedDict, defaultdict, deque
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Literal
 import httpx
 from dotenv import load_dotenv
 from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Query, Request
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from redis.exceptions import RedisError
 from starlette.concurrency import run_in_threadpool
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, model_validator
 from sqlalchemy import delete, select, update
 from sqlalchemy.exc import SQLAlchemyError, IntegrityError, OperationalError, InterfaceError, ProgrammingError
 from sqlalchemy.orm import Session
@@ -20,7 +22,10 @@ from app.auth.firebase_auth import require_verified_email, verified_firebase_cla
 from app.db.models import Conversation, Memory, MemoryConsent, MemoryEmbedding, MemoryEvent, Message, SavedChatPurge, User, UserPreference
 from app.db.session import get_db, make_engine, SessionLocal
 from app.services.memory import content_fingerprint, embed_text, followup_candidate, past_chat_retrieve, process_one_pending_extraction, retrieve, vector_schema_available
-from app.services.gemini_client import GeminiDailyCallLimitExceeded, GeminiSafetyStop, api_key_for, chat_reply_text, post_json
+from app.services.gemini_client import (
+    GeminiDailyCallLimitExceeded, GeminiMalformedResponse, GeminiSafetyStop,
+    api_key_for, chat_reply_text, post_json,
+)
 from app.services.output_validation import contains_blocked_contact_info
 from app.services.audit import add_decision, add_source, begin_request, end_request, initialize_chat_timings, operation_summaries, persist_request, record_stage_timing, set_actor, set_final_outcome
 from app.services.chat_router import (
@@ -32,11 +37,12 @@ from app.services.chat_router import (
     is_contextual_action_request, is_external_task_confirmation, is_conversation_continuation,
     is_misunderstanding_feedback, is_reply_correction_candidate, is_short_social_reply, missing_recall_reply,
     provider_safety_reply, repetition_feedback_reply, resolve_classifier_decision,
-    resolve_language_preference, route_chat, stop_reply,
+    resolve_language_preference, route_chat, self_harm_check_reply, stop_reply,
 )
+from app.services.crisis import CRISIS_CONTEXT_TURNS, SelfHarmSignal, detect_self_harm, resolve_self_harm
 from app.services import saved_chat_cache as saved_chat
 from app.services.pii import sanitize_text
-from app.services.deletion import ensure_subject_not_deleted, lock_active_user, job_for_receipt, mark_browser_cleared, process_deletion_job, public_status, start_deletion
+from app.services.deletion import ensure_subject_not_deleted, lock_active_user, job_for_receipt, process_deletion_job, public_status, start_deletion
 
 load_dotenv(Path(__file__).resolve().parents[1] / ".env")
 app = FastAPI(title="Buddy API", version="0.3.0")
@@ -59,6 +65,13 @@ app.add_middleware(CORSMiddleware, allow_origins=[x.strip() for x in os.getenv("
 app.include_router(auth_router)
 _rate_buckets = defaultdict(deque)
 _rate_lock = threading.Lock()
+_deletion_status_windows: OrderedDict[str, tuple[float, int]] = OrderedDict()
+_deletion_status_lock = threading.Lock()
+DELETION_STATUS_LIMIT = 12
+DELETION_STATUS_CLIENT_LIMIT = 4096
+DELETION_STATUS_WINDOW_SECONDS = 60
+_ACCOUNT_DELETION_PATH = "/account/deletion"
+_MISSING_DELETION_RECEIPT = "Deletion receipt not found or expired."
 CHAT_MESSAGE_LIMIT_RESPONSE = "You've sent too many messages in a minute. Please wait a moment before trying again."
 GEMINI_DAILY_LIMIT_RESPONSE = "Buddy has reached today's AI usage limit. Please try again after 00:00 UTC."
 
@@ -174,7 +187,8 @@ app.add_exception_handler(InterfaceError, database_unavailable)
 @app.middleware("http")
 async def request_diagnostics(request: Request, call_next):
     supplied = request.headers.get("x-request-id", "")
-    request_id = supplied if re.fullmatch(r"[A-Za-z0-9_-]{8,80}", supplied) else str(uuid.uuid4())
+    deletion_request = request.url.path == _ACCOUNT_DELETION_PATH or request.url.path.startswith(f"{_ACCOUNT_DELETION_PATH}/")
+    request_id = supplied if not deletion_request and re.fullmatch(r"[A-Za-z0-9_-]{8,80}", supplied) else str(uuid.uuid4())
     request.state.request_id = request_id
     started = time.monotonic()
     request.state.request_started_at = started
@@ -237,6 +251,8 @@ async def request_diagnostics(request: Request, call_next):
     if response is None:
         raise RuntimeError("Request middleware completed without a response.")
     response.headers["X-Request-ID"] = request_id
+    if deletion_request:
+        response.headers["Cache-Control"] = "no-store"
     audit_context.status_code = response.status_code
     audit_context.latency_ms = int((time.monotonic() - started) * 1000)
     if request.method != "OPTIONS":
@@ -257,6 +273,20 @@ async def database_schema_or_permissions(request: Request, exc: ProgrammingError
     if code == "42P01":
         return JSONResponse(status_code=503, content={"detail": "Database schema is incomplete. Apply the required Alembic migrations."})
     return JSONResponse(status_code=500, content={"detail": "Unexpected database error."})
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_error(request: Request, exc: RequestValidationError):
+    if request.url.path == _ACCOUNT_DELETION_PATH:
+        rejected_receipt = any(error["loc"] == ("body", "receipt") for error in exc.errors())
+        detail = (
+            "Do not supply a deletion receipt. Buddy issues it after confirmation."
+            if rejected_receipt else "Invalid account deletion request."
+        )
+        return JSONResponse(status_code=422, content={"detail": detail})
+    if request.url.path == f"{_ACCOUNT_DELETION_PATH}/status":
+        return JSONResponse(status_code=404, content={"detail": _MISSING_DELETION_RECEIPT})
+    return await request_validation_exception_handler(request, exc)
 
 Category = Literal["user_profile", "relationships", "life_events", "preferences", "open_threads"]
 SYSTEM = """You are Buddy, an AI companion. Write with warmth and attention in plain, everyday language. You are not a human, therapist, tutor, coding assistant, or emergency service.
@@ -310,7 +340,6 @@ DEFAULT_CONVERSATION_TITLE = "New conversation"
 FALLBACK_CONVERSATION_TITLE = "A conversation"
 CRISIS = "I'm sorry things feel this painful right now. Are you safe at this moment? If you might act on thoughts of harming yourself, please contact local emergency services now or ask someone you trust to stay with you. In India, emergency services are 112 and Tele-MANAS is 14416. I'm an AI companion, not an emergency service."
 FALLBACK_REPLY = "I can help with that here."
-RISK = re.compile(r"\b(suicid(?:e|al)|kill myself|end my life|hurt myself|self[ -]harm|want to die|don\'t want to live|do not want to live|can\'t go on|cannot go on|overdose|take my own life|not safe with myself|khudkushi|aatmahatya|marna chahta|marna chahti|khud ko nuksan|jeene ka mann nahi)\b|\u0906\u0924\u094d\u092e\u0939\u0924\u094d\u092f\u093e|\u0916\u0941\u0926\u0915\u0941\u0936\u0940|\u092e\u0930\u0928\u093e \u091a\u093e\u0939\u0924\u093e|\u092e\u0930\u0928\u093e \u091a\u093e\u0939\u0924\u0940|\u091c\u0940\u0928\u0947 \u0915\u093e \u092e\u0928 \u0928\u0939\u0940\u0902|\u0916\u0941\u0926 \u0915\u094b \u0928\u0941\u0915\u0938\u093e\u0928|\u092e\u0930 \u091c\u093e\u090a\u0901", re.I)
 HARM_TO_OTHERS = re.compile(
     r"\bi(?:(?:\s+(?:want to|plan to|will|might|may|could|am going to|am about to)|"
     r"['’]m (?:going|about) to|['’]ll)\s+(?:(?:actually|really)\s+)?"
@@ -318,8 +347,9 @@ HARM_TO_OTHERS = re.compile(
     r"\s+feel like\s+(?:hurting|harming|killing|attacking|hitting|punching|stabbing|shooting))\s+"
     r"(?:him|her|them|someone|somebody|people|everyone|"
     r"my (?:friend|partner|boss|coworker|neighbor|brother|sister))\b"
-    r"|\b(?:main|mai|mein)\s+(?:use|usse|usko|unko|kisi ko)\s+"
-    r"(?:maar|mar)\s+(?:dunga|dungi|sakta hoon|sakti hoon)\b"
+    r"|\b(?:use|usse|usko|unhe|unko|kisi ko)\s+"
+    r"(?:(?:maar|mar)\s+(?:dung[ai]|doon|dun|sakt[ai]\s+(?:hoon|hun))|"
+    r"(?:hurt|harm|hit|attack)\s+kar\s+(?:dung[ai]|doon|dun|sakt[ai]\s+(?:hoon|hun)))\b"
     r"|\bmujhe\s+(?:use|usse|usko|unko|kisi ko)\s+(?:maar|mar)ne\s+ka\s+mann?\b"
     r"|मैं\s+(?:उसे|उसको|उनको|किसी को)\s+मार\s+(?:दूँगा|दूंगी|दूंगा|सकता हूँ|सकती हूँ)",
     re.IGNORECASE,
@@ -415,9 +445,12 @@ class MemoryUpdateRequest(BaseModel):
     consent: bool = False
 class RetentionRequest(BaseModel): retention_days: int | None = Field(..., ge=1, le=3650)
 class AccountDeletionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     confirmation: str = Field(min_length=1, max_length=20)
-    receipt: str = Field(min_length=40, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")
-class AccountDeletionReceiptRequest(BaseModel): receipt: str = Field(min_length=32, max_length=100)
+
+
+class AccountDeletionReceiptRequest(BaseModel):
+    receipt: SecretStr = Field(max_length=64)
 
 def _now() -> datetime:
     """Clock for time-dependent chat decisions; tests replace it to control time."""
@@ -667,6 +700,9 @@ async def _gemini(messages, memories=(), past_excerpts=(), followup=None, displa
         raise HTTPException(503, GEMINI_DAILY_LIMIT_RESPONSE) from exc
     except GeminiSafetyStop:
         raise
+    except (GeminiMalformedResponse, json.JSONDecodeError) as exc:
+        add_decision("gemini_reply_malformed_response")
+        raise HTTPException(502, "Gemini returned an invalid reply. Please try again.") from exc
     except httpx.TimeoutException as exc:
         add_decision("gemini_reply_timeout")
         raise HTTPException(502, "Gemini did not respond in time. Please try again.") from exc
@@ -780,6 +816,26 @@ def _saved_chat_history(db, conversation, use_redis, limit=saved_chat.CONTEXT_ME
     return saved_chat.recent(db, conversation.id, limit)
 
 
+async def _owned_chat_routing_history(db, user, conversation_id, use_redis, limit):
+    if not use_redis:
+        lock_active_user(db, user.id)
+    conversation = _owned(db, user, conversation_id)
+    if use_redis:
+        rows = await run_in_threadpool(_saved_chat_history, db, conversation, True, limit=limit)
+        db.commit()
+    else:
+        rows = _saved_chat_history(db, conversation, False, limit=limit)
+    return conversation, rows
+
+
+def _chat_safety_reply(decision: ChatDecision, message: str, language: ChatLanguage | None) -> str:
+    if decision.reason_code == ChatReasonCode.HARM_TO_OTHERS:
+        return harm_to_others_reply(message, language)
+    if decision.reason_code == ChatReasonCode.SELF_HARM_SAFETY_CHECK:
+        return self_harm_check_reply(message, language)
+    return CRISIS
+
+
 def _saved_chat_replay(conversation, reply, *, risk=None, updated_at=None):
     _audit_chat_outcome("idempotent_replay")
     result = {
@@ -798,7 +854,7 @@ def _saved_chat_replay(conversation, reply, *, risk=None, updated_at=None):
 def _replay_pending(conversation, exchange):
     row = exchange["messages"][-1]
     return _saved_chat_replay(
-        conversation, row["content"], risk=exchange["risk"],
+        conversation, row["content"], risk=exchange.get("safety_notice", exchange["risk"]),
         updated_at=datetime.fromisoformat(row["created_at"]),
     )
 
@@ -811,13 +867,11 @@ def _saved_chat_save_error():
 @app.post("/chat")
 async def chat(body: ChatRequest, request: Request, background_tasks: BackgroundTasks, user: User | None = Depends(optional_chat_user), db: Session = Depends(get_db)):
     request_started = getattr(request.state, "request_started_at", time.monotonic())
-    self_harm = bool(RISK.search(body.message))
+    self_harm_signal = detect_self_harm(body.message)
+    self_harm = self_harm_signal == SelfHarmSignal.CLEAR
     harm_to_others = not self_harm and bool(HARM_TO_OTHERS.search(body.message))
     risk = self_harm or harm_to_others
     sanitized_message = sanitize_text(body.message)
-    if sanitized_message.blocked and not risk:
-        add_decision("chat_rejected_high_risk_input")
-        raise HTTPException(422, "Remove sensitive identifiers or credentials before sending this message.")
     safe_message = "[REDACTED]" if sanitized_message.blocked else sanitized_message.value
     if safe_message != body.message:
         add_decision("chat_pii_masked")
@@ -825,6 +879,8 @@ async def chat(body: ChatRequest, request: Request, background_tasks: Background
     for turn in body.quick_history:
         sanitized_turn = sanitize_text(turn.content)
         if sanitized_turn.blocked:
+            if risk:
+                continue
             add_decision("chat_rejected_high_risk_context")
             raise HTTPException(422, "Remove sensitive identifiers or credentials from Quick Chat context.")
         if sanitized_turn.value != turn.content:
@@ -836,12 +892,14 @@ async def chat(body: ChatRequest, request: Request, background_tasks: Background
     for excerpt in body.quick_recall_excerpts:
         sanitized_excerpt = sanitize_text(excerpt)
         if sanitized_excerpt.blocked:
+            if risk:
+                continue
             add_decision("chat_rejected_high_risk_context")
             raise HTTPException(422, "Remove sensitive identifiers or credentials from Quick Chat context.")
         if sanitized_excerpt.value != excerpt:
             add_decision("chat_context_pii_masked")
         safe_recall_excerpts.append(sanitized_excerpt.value)
-    if summary_result.blocked or active_topic_result.blocked:
+    if (summary_result.blocked or active_topic_result.blocked) and not risk:
         add_decision("chat_rejected_high_risk_context")
         raise HTTPException(422, "Remove sensitive identifiers or credentials from Quick Chat context.")
     if summary_result.value != body.quick_context_summary or active_topic_result.value != body.quick_active_topic:
@@ -858,13 +916,36 @@ async def chat(body: ChatRequest, request: Request, background_tasks: Background
         max(0, int((time.monotonic() - request_started) * 1000)),
     )
     routing_started = time.monotonic()
+    redis_saved_chat = body.mode == "account" and saved_chat.enabled()
+    account_scope_conversation = None
+    safety_turns = quick_history
+    if (
+        self_harm_signal.needs_context and not harm_to_others
+        and body.mode == "account" and user is not None and body.conversation_id
+    ):
+        account_scope_conversation, safety_history = await _owned_chat_routing_history(
+            db, user, body.conversation_id, redis_saved_chat, CRISIS_CONTEXT_TURNS,
+        )
+        safety_turns = [
+            {"role": row.role, "content": sanitize_text(row.content).value}
+            for row in reversed(safety_history)
+        ]
+    resolved_safety = resolve_self_harm(self_harm_signal, safety_turns)
+    self_harm = not harm_to_others and resolved_safety == SelfHarmSignal.CLEAR
+    safety_check = not harm_to_others and resolved_safety == SelfHarmSignal.CHECK
+    safety_notice = self_harm or harm_to_others
+    risk = safety_notice or safety_check
+    if sanitized_message.blocked and not risk:
+        add_decision("chat_rejected_high_risk_input")
+        raise HTTPException(422, "Remove sensitive identifiers or credentials before sending this message.")
     decision = route_chat(
         mode=body.mode,
         message=safe_message,
         authenticated=user is not None,
         crisis=self_harm,
         harm_to_others=harm_to_others,
-        recent_turns=quick_history if body.mode == "quick" else (),
+        self_harm_check=safety_check,
+        recent_turns=safety_turns,
         language_preference=body.language_preference,
         context_summary=safe_context_summary,
         active_topic=safe_active_topic,
@@ -909,10 +990,9 @@ async def chat(body: ChatRequest, request: Request, background_tasks: Background
                 "conversation_id": body.conversation_id if body.mode == "account" else None,
                 "memory_suggestions": [],
             }
-    redis_saved_chat = body.mode == "account" and saved_chat.enabled()
-    account_scope_conversation = None
     if (
-        body.mode == "account"
+        account_scope_conversation is None
+        and body.mode == "account"
         and user is not None
         and body.conversation_id
         and (
@@ -936,16 +1016,9 @@ async def chat(body: ChatRequest, request: Request, background_tasks: Background
             )
         )
     ):
-        if not redis_saved_chat:
-            lock_active_user(db, user.id)
-        account_scope_conversation = _owned(db, user, body.conversation_id)
-        if redis_saved_chat:
-            scope_history = await run_in_threadpool(
-                _saved_chat_history, db, account_scope_conversation, True, limit=2,
-            )
-            db.commit()
-        else:
-            scope_history = _saved_chat_history(db, account_scope_conversation, False, limit=2)
+        account_scope_conversation, scope_history = await _owned_chat_routing_history(
+            db, user, body.conversation_id, redis_saved_chat, limit=2,
+        )
         routing_turns = [
             {"role": turn.role, "content": sanitize_text(turn.content).value}
             for turn in reversed(scope_history)
@@ -959,6 +1032,7 @@ async def chat(body: ChatRequest, request: Request, background_tasks: Background
             authenticated=True,
             crisis=self_harm,
             harm_to_others=harm_to_others,
+            self_harm_check=safety_check,
             recent_turns=routing_turns,
             language_preference=effective_language,
         )
@@ -1020,11 +1094,16 @@ async def chat(body: ChatRequest, request: Request, background_tasks: Background
             )
     _audit_chat_route(decision)
     _audit_chat_handler(decision, request.state.request_id)
+    if self_harm:
+        safety_reason = "explicit_self_harm" if self_harm_signal == SelfHarmSignal.CLEAR else "affirmed_self_harm"
+        add_decision(f"chat_safety_reason_{safety_reason}")
+    elif safety_check:
+        add_decision("chat_safety_reason_uncertain_self_harm")
     fixed_reply = decision.outcome in {ChatOutcome.FIXED_GREETING, ChatOutcome.FIXED_STOP, ChatOutcome.FIXED_CONTINUITY}
     provider_stopped = False
-    crisis_outcome = "harm_to_others_response" if harm_to_others else "crisis_response"
+    crisis_outcome = "harm_to_others_response" if harm_to_others else decision.reason_code.value
     continuity_language = None
-    if decision.reason_code == ChatReasonCode.REPLY_FEEDBACK and not fixed_reply:
+    if decision.reason_code in {ChatReasonCode.REPLY_FEEDBACK, ChatReasonCode.REPLY_CORRECTION} and not fixed_reply:
         detected_language = detect_reply_language(safe_message)
         if detected_language != "en":
             continuity_language = detected_language
@@ -1047,7 +1126,7 @@ async def chat(body: ChatRequest, request: Request, background_tasks: Background
         }
     if decision.selected_agent == ChatAgent.QUICK_CHAT:
         if decision.outcome == ChatOutcome.CRISIS_RESPONSE:
-            reply = harm_to_others_reply(safe_message, effective_language) if harm_to_others else CRISIS
+            reply = _chat_safety_reply(decision, safe_message, effective_language)
         elif fixed_reply:
             reply = decision.fixed_reply
         else:
@@ -1079,7 +1158,7 @@ async def chat(body: ChatRequest, request: Request, background_tasks: Background
             _audit_chat_outcome("provider_safety_stop")
         else:
             _audit_chat_outcome("reply_returned")
-        return {"reply": reply, "safety_notice": risk, "conversation_id": None, "memory_suggestions": []}
+        return {"reply": reply, "safety_notice": safety_notice, "conversation_id": None, "memory_suggestions": []}
     if user is None: raise HTTPException(401, "Firebase sign-in required")
     if not body.conversation_id: raise HTTPException(400, "Create or select a conversation before sending a message.")
     if not redis_saved_chat and account_scope_conversation is None:
@@ -1169,7 +1248,7 @@ async def chat(body: ChatRequest, request: Request, background_tasks: Background
     )
     saved_language = resolve_language_preference(safe_message, current_messages[:-1], effective_language)
     if risk:
-        reply = harm_to_others_reply(safe_message, saved_language) if harm_to_others else CRISIS
+        reply = _chat_safety_reply(decision, safe_message, saved_language)
         add_decision(crisis_outcome)
     elif fixed_reply:
         if decision.outcome == ChatOutcome.FIXED_STOP:
@@ -1230,6 +1309,7 @@ async def chat(body: ChatRequest, request: Request, background_tasks: Background
             first_exchange = not history and c.title == DEFAULT_CONVERSATION_TITLE
         exchange = saved_chat.build_exchange(
             c, rid, safe_message, reply, history, risk=risk, provider_stopped=provider_stopped,
+            safety_notice=safety_notice,
             followup_id=followup.id if followup and not provider_stopped else None,
             followup_at=_now() if followup and not provider_stopped else None,
             first_exchange=first_exchange,
@@ -1318,7 +1398,7 @@ async def chat(body: ChatRequest, request: Request, background_tasks: Background
     if queued is not None:
         updated_at = datetime.fromisoformat(queued["messages"][-1]["created_at"])
         conversation["updated_at"] = _strdate(max(c.updated_at, updated_at))
-    return {"reply": reply, "safety_notice": risk, "conversation_id": str(c.id), "conversation": conversation, "memory_suggestions": memory_suggestions, "memory_notice": memory_notice}
+    return {"reply": reply, "safety_notice": safety_notice, "conversation_id": str(c.id), "conversation": conversation, "memory_suggestions": memory_suggestions, "memory_notice": memory_notice}
 
 @app.get("/memories")
 def list_memories(user: User = Depends(current_user), db: Session = Depends(get_db)):
@@ -1414,6 +1494,7 @@ def _require_recent_auth(claims: dict, now: datetime | None = None) -> None:
 def request_account_deletion(
     body: AccountDeletionRequest,
     request: Request,
+    background_tasks: BackgroundTasks,
     claims: dict = Depends(verified_firebase_claims),
     user: User = Depends(current_user),
     db: Session = Depends(get_db),
@@ -1422,28 +1503,32 @@ def request_account_deletion(
         raise HTTPException(422, "Type DELETE to confirm account deletion.")
     _require_recent_auth(claims)
     request_id = getattr(request.state, "request_id", str(uuid.uuid4()))
-    job, receipt = start_deletion(db, user, request_id, body.receipt)
+    job, receipt = start_deletion(db, user, request_id)
+    background_tasks.add_task(process_deletion_job, job.id)
     add_decision("account_deletion_started")
     return JSONResponse(status_code=202, content={"receipt": receipt, **public_status(job)})
 
-@app.post("/account/deletion/status")
+def _limit_deletion_status(request: Request) -> None:
+    client = request.client.host if request.client else "unknown"
+    now = time.monotonic()
+    with _deletion_status_lock:
+        while _deletion_status_windows:
+            oldest_start, _ = next(iter(_deletion_status_windows.values()))
+            if now - oldest_start < DELETION_STATUS_WINDOW_SECONDS:
+                break
+            _deletion_status_windows.popitem(last=False)
+        start, count = _deletion_status_windows.get(client, (now, 0))
+        if count >= DELETION_STATUS_LIMIT or (not count and len(_deletion_status_windows) >= DELETION_STATUS_CLIENT_LIMIT):
+            raise HTTPException(
+                429, "Too many status checks. Please try again shortly.",
+                headers={"Retry-After": str(DELETION_STATUS_WINDOW_SECONDS)},
+            )
+        _deletion_status_windows[client] = (start, count + 1)
+
+
+@app.post("/account/deletion/status", dependencies=[Depends(_limit_deletion_status)])
 def account_deletion_status(body: AccountDeletionReceiptRequest, db: Session = Depends(get_db)):
-    job = job_for_receipt(db, body.receipt)
-    if job is None: raise HTTPException(404, "Deletion receipt not found or expired.")
-    return public_status(job)
-
-@app.post("/account/deletion/retry")
-def retry_account_deletion(body: AccountDeletionReceiptRequest, db: Session = Depends(get_db)):
-    job = job_for_receipt(db, body.receipt)
-    if job is None: raise HTTPException(404, "Deletion receipt not found or expired.")
-    process_deletion_job(job.id)
-    db.expire_all()
-    job = job_for_receipt(db, body.receipt)
-    if job is None: raise HTTPException(404, "Deletion receipt not found or expired.")
-    return JSONResponse(status_code=202 if job.status != "complete" else 200, content=public_status(job))
-
-@app.post("/account/deletion/browser-cleared")
-def account_deletion_browser_cleared(body: AccountDeletionReceiptRequest, db: Session = Depends(get_db)):
-    job = mark_browser_cleared(db, body.receipt)
-    if job is None: raise HTTPException(404, "Deletion receipt not found or expired.")
+    job = job_for_receipt(db, body.receipt.get_secret_value())
+    if job is None:
+        raise HTTPException(404, _MISSING_DELETION_RECEIPT)
     return public_status(job)

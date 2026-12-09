@@ -42,6 +42,10 @@ class GeminiSafetyStop(ValueError):
         super().__init__(self.reason_code)
 
 
+class GeminiMalformedResponse(ValueError):
+    """The provider reply did not have the expected JSON structure."""
+
+
 def _safety_stop(body: dict) -> str | None:
     feedback = body.get("promptFeedback")
     reason = feedback.get("blockReason") if isinstance(feedback, dict) else None
@@ -56,17 +60,22 @@ def _safety_stop(body: dict) -> str | None:
 
 
 def chat_reply_text(body: dict) -> str:
-    candidates = body.get("candidates")
-    if not isinstance(candidates, list) or not candidates or not isinstance(candidates[0], dict):
+    if not isinstance(body, dict):
+        raise GeminiMalformedResponse("Invalid Gemini response object.")
+    candidates = body.get("candidates", [])
+    if not isinstance(candidates, list):
+        raise GeminiMalformedResponse("Invalid Gemini candidates.")
+    if not candidates:
         return ""
-    content = candidates[0].get("content")
-    parts = content.get("parts") if isinstance(content, dict) else None
-    if not isinstance(parts, list):
-        return ""
-    return "".join(
-        part["text"] for part in parts
-        if isinstance(part, dict) and isinstance(part.get("text"), str)
-    ).strip()
+    candidate = candidates[0]
+    if not isinstance(candidate, dict):
+        raise GeminiMalformedResponse("Invalid Gemini candidate.")
+    content = candidate.get("content", {})
+    if not isinstance(content, dict) or not isinstance(parts := content.get("parts", []), list):
+        raise GeminiMalformedResponse("Invalid Gemini content.")
+    if any(not isinstance(part, dict) or not isinstance(part.get("text", ""), str) for part in parts):
+        raise GeminiMalformedResponse("Invalid Gemini reply part.")
+    return "".join(part.get("text", "") for part in parts).strip()
 
 
 class DailyProviderCallLimiter:
@@ -171,19 +180,18 @@ async def post_json(
             response.raise_for_status()
         try:
             body = response.json()
-        except ValueError:
+            if not isinstance(body, dict):
+                raise GeminiMalformedResponse("Invalid Gemini response object.")
+            safety_stop = _safety_stop(body) if operation == "generateContent" else None
+            outcome = "success"
+            if safety_stop:
+                outcome = "safety_stop"
+            elif purpose == "chat" and operation == "generateContent" and not chat_reply_text(body):
+                outcome = "empty_response"
+        except ValueError as exc:
             record_gemini_operation(operation, model, "invalid_response", getattr(response, "status_code", None), None, int((time.monotonic() - started) * 1000), purpose=purpose)
-            raise
-        if not isinstance(body, dict):
-            record_gemini_operation(operation, model, "invalid_response", getattr(response, "status_code", None), None, int((time.monotonic() - started) * 1000), purpose=purpose)
-            raise ValueError("Gemini returned an invalid response.")
+            raise GeminiMalformedResponse("Invalid Gemini response.") from exc
         usage = body.get("usageMetadata")
-        safety_stop = _safety_stop(body) if operation == "generateContent" else None
-        outcome = "success"
-        if safety_stop:
-            outcome = "safety_stop"
-        elif purpose == "chat" and operation == "generateContent" and not chat_reply_text(body):
-            outcome = "empty_response"
         record_gemini_operation(
             operation, model, outcome, getattr(response, "status_code", None),
             usage if isinstance(usage, dict) else None,

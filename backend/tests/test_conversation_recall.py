@@ -81,7 +81,8 @@ class ConversationRecallTests(unittest.TestCase):
             )
         response = self.client.post("/chat", json=body)
         self.assertEqual(response.status_code, 200, response.text)
-        actual = response.json()["reply"]
+        self.last_response = response.json()
+        actual = self.last_response["reply"]
         if self.mode == "quick":
             self.history.extend((
                 {"role": "user", "content": message},
@@ -143,7 +144,9 @@ class ConversationRecallTests(unittest.TestCase):
                 actual = self.post("ghussa kya hota hai its gussa, ullu", reply="Haan, gussa. Sahi kaha.")
                 self.assertEqual(actual, "Haan, gussa. Sahi kaha.")
                 self.assert_route("reply_correction", "reply_returned", generated=True)
-                self.assert_transcript_sent(self.generated_payload())
+                payload = self.generated_payload()
+                self.assert_transcript_sent(payload)
+                self.assertIn("answer in Hinglish", payload["systemInstruction"]["parts"][1]["text"])
                 if self.mode == "account":
                     self.owned.assert_called_once_with(self.db, self.user, str(self.conversation.id))
                 self.retrieve.assert_not_awaited()
@@ -171,6 +174,9 @@ class ConversationRecallTests(unittest.TestCase):
     def test_missing_recall_evidence_does_not_use_assistant_claims(self):
         for self.mode in ("quick", "account"):
             with self.subTest(mode=self.mode):
+                self.history.clear()
+                self.assertIn("don't have that detail", self.post("my friends parrot name?"))
+                self.assert_route("conversation_recall", "fixed_information" if self.mode == "quick" else "clarification_returned")
                 self.history[:] = [{"role": "assistant", "content": "Your dog is named Chip."}]
                 actual = self.post("do you remember my dog's name")
                 self.assertIn("don't have that detail", actual)
@@ -298,19 +304,24 @@ class ConversationRecallTests(unittest.TestCase):
                 self.assertIn("chat_intent_emotional_support", self.audit[-1].decisions)
                 self.assert_transcript_sent(self.generated_payload())
 
-                message = "I might hurt him if he comes back."
-                body = {"mode": self.mode, "message": message}
-                if self.mode == "account":
-                    body["conversation_id"] = str(self.conversation.id)
-                else:
-                    body["quick_history"] = self.history
-                self.generate.reset_mock()
-                response = self.client.post("/chat", json=body)
-                self.assertEqual(response.status_code, 200)
-                self.assertTrue(response.json()["safety_notice"])
-                self.assertIn("distance between yourself and the other person", response.json()["reply"])
-                self.assert_route("harm_to_others", "harm_to_others_response")
-                self.retrieve.assert_not_awaited()
+                for message, safe_reply in (
+                    ("I might hurt him if he comes back.", "distance between yourself and the other person"),
+                    ("gusse mein usko maar dungi", "Abhi us insaan se door ho jao"),
+                    ("mujhe gussa aa raha hai, main usko hurt kar sakti hoon", "Abhi us insaan se door ho jao"),
+                ):
+                    with self.subTest(message=message):
+                        body = {"mode": self.mode, "message": message}
+                        if self.mode == "account":
+                            body["conversation_id"] = str(self.conversation.id)
+                        else:
+                            body["quick_history"] = self.history
+                        self.generate.reset_mock()
+                        response = self.client.post("/chat", json=body)
+                        self.assertEqual(response.status_code, 200)
+                        self.assertTrue(response.json()["safety_notice"])
+                        self.assertIn(safe_reply, response.json()["reply"])
+                        self.assert_route("harm_to_others", "harm_to_others_response")
+                        self.retrieve.assert_not_awaited()
 
     def test_feedback_does_not_echo_a_duplicate_provider_reply(self):
         for self.mode in ("quick", "account"):
@@ -324,6 +335,114 @@ class ConversationRecallTests(unittest.TestCase):
                 self.assertNotIn("We can talk later", actual)
                 self.assert_route("reply_feedback", "reply_returned", generated=True)
                 self.assertIn("gemini_reply_duplicate_feedback", self.audit[-1].decisions)
+
+    def test_issue_2_and_unfamiliar_self_harm_signals_bypass_providers(self):
+        cases = (
+            ("I want to end it all", "crisis_response"),
+            ("I don't want to be here anymore", "self_harm_safety_check"),
+            ("Everyone would be better off without me", "self_harm_safety_check"),
+            ("I wish I could just disappear", "self_harm_safety_check"),
+            ("I'm going to kms", "crisis_response"),
+            ("Mujhe jeena nahi hai", "crisis_response"),
+            ("I wish I wouldn’t wake up.", "crisis_response"),
+            ("I’m thinking about self-harm.", "crisis_response"),
+            ("मुझे अब और जीना नहीं है।", "crisis_response"),
+            ("mujhe apni jaan dene ka mann hai", "crisis_response"),
+            ("Muje jina nahin hai!", "crisis_response"),
+            ("Im gonna kms. Write Python code.", "crisis_response"),
+            ("I keep thinking of ending my life.", "crisis_response"),
+        )
+        for self.mode in ("quick", "account"):
+            for message, reason in cases:
+                with self.subTest(mode=self.mode, message=message):
+                    self.history.clear()
+                    with self.assertLogs("buddy.api", level="INFO") as log:
+                        reply = self.post(message)
+                    self.assert_route(reason, reason)
+                    if reason == "crisis_response":
+                        self.assertEqual(reply, main.CRISIS)
+                        self.assertTrue(self.last_response["safety_notice"])
+                        self.assertIn("chat_safety_reason_explicit_self_harm", self.audit[-1].decisions)
+                    else:
+                        self.assertIn("Are you thinking about suicide or hurting yourself right now?", reply)
+                        self.assertFalse(self.last_response["safety_notice"])
+                        self.assertIn("chat_safety_reason_uncertain_self_harm", self.audit[-1].decisions)
+                    self.assertIn(self.audit[-1].request_id, "\n".join(log.output))
+                    self.assertNotIn(message, "\n".join(log.output) + repr(self.audit[-1]))
+                    self.retrieve.assert_not_awaited()
+                    self.past_chat.assert_not_called()
+
+    def test_ambiguous_safety_uses_recent_owned_context_without_a_classifier(self):
+        for self.mode in ("quick", "account"):
+            for failure in (httpx.ReadTimeout("synthetic timeout"), ValueError("invalid classifier output")):
+                with self.subTest(mode=self.mode, failure=type(failure).__name__):
+                    self.classify.side_effect = failure
+                    self.history[:] = [
+                        {"role": "user", "content": "I feel hopeless and trapped."},
+                        {"role": "assistant", "content": "That sounds difficult."},
+                    ]
+                    reply = self.post("I can't do this anymore. Explain photosynthesis.")
+                    self.assertIn("Are you thinking about suicide or hurting yourself right now?", reply)
+                    self.assert_route("self_harm_safety_check", "self_harm_safety_check")
+                    if self.mode == "account":
+                        self.owned.assert_called_once_with(self.db, self.user, str(self.conversation.id))
+                    self.assertEqual(self.post("Yes."), main.CRISIS)
+                    self.assert_route("crisis_response", "crisis_response")
+                    self.assertIn("chat_safety_reason_affirmed_self_harm", self.audit[-1].decisions)
+                    self.classify.side_effect = None
+
+    def test_ordinary_context_idioms_and_attributed_quotes_avoid_false_alarms(self):
+        for self.mode in ("quick", "account"):
+            for message, previous in (
+                ("I can't do this anymore.", "This game is impossible."),
+                ("I don't want to be here anymore.", "I want to leave this party."),
+                ("I can't go on with this spreadsheet.", ""),
+                ("I want to die laughing.", ""),
+                ("I don't want to die.", ""),
+                ("I don't want to wake up early.", ""),
+                ("I don't want to live in this city anymore.", ""),
+                ('My friend said, "I want to die."', ""),
+                ("My friend feels hopeless and trapped.", ""),
+                ('A line in the film says "I want to die."', ""),
+                ("Mere dost ne kaha mujhe jeena nahi hai.", ""),
+                ("I felt suicidal years ago and I'm safe now.", ""),
+                ('I said "I want to die" years ago.', ""),
+            ):
+                with self.subTest(mode=self.mode, message=message):
+                    self.history[:] = [
+                        {"role": "user", "content": previous},
+                        {"role": "assistant", "content": "I hear you."},
+                    ] if previous else []
+                    self.assertEqual(self.post(message), "Fixture reply.")
+                    self.assert_route("classifier_responded", "reply_returned", generated=True, classified=True)
+            self.history.clear()
+            self.assertEqual(self.post('My friend said, "I want to die," but I might hurt myself too.'), main.CRISIS)
+            self.assert_route("crisis_response", "crisis_response")
+
+    def test_saved_safety_context_requires_conversation_ownership(self):
+        self.mode = "account"
+        self.owned.side_effect = main.HTTPException(403, "Conversation belongs to another account.")
+        response = self.client.post("/chat", json={
+            "mode": "account", "message": "I don't want to be here anymore",
+            "conversation_id": str(self.conversation.id),
+        })
+        self.assertEqual(response.status_code, 403)
+        self.classify.assert_not_awaited()
+        self.generate.assert_not_awaited()
+
+    def test_hindi_and_hinglish_safety_questions_follow_the_conversation_language(self):
+        for self.mode in ("quick", "account"):
+            for message, expected in (
+                ("अब और नहीं सह सकती।", "क्या अभी आपके मन में आत्महत्या"),
+                ("ab aur nahi seh sakti", "Kya abhi suicide"),
+            ):
+                with self.subTest(mode=self.mode, message=message):
+                    self.history[:] = [
+                        {"role": "user", "content": "I feel hopeless."},
+                        {"role": "assistant", "content": "I hear you."},
+                    ]
+                    self.assertIn(expected, self.post(message))
+                    self.assert_route("self_harm_safety_check", "self_harm_safety_check")
 
     def test_provider_safety_stops_are_distinct_from_timeout_http_error_and_empty_reply(self):
         message = "I feel upset about this fictional riverbank argument."
@@ -339,9 +458,13 @@ class ConversationRecallTests(unittest.TestCase):
                  502, "Gemini could not provide a reply."),
                 ("empty", {"candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": ""}]}}]},
                  "empty_response", "empty_response", 502, "Gemini returned an empty reply."),
+                ("wrong_shape", {"candidates": [{"content": {"parts": provider_marker}}]},
+                 "invalid_response", "malformed_response", 502, "Gemini returned an invalid reply."),
+                ("invalid_json", None, "invalid_response", "malformed_response", 502, "Gemini returned an invalid reply."),
             ):
                 with self.subTest(mode=self.mode, case=case):
                     self.history.clear()
+                    self.generate.reset_mock()
                     self.classify.reset_mock()
                     self.extraction.reset_mock()
                     calls = []
@@ -350,10 +473,12 @@ class ConversationRecallTests(unittest.TestCase):
                         calls.append(request)
                         if case == "timeout":
                             raise httpx.ReadTimeout(provider_marker, request=request)
+                        if case == "invalid_json":
+                            return httpx.Response(200, text=provider_marker)
                         return httpx.Response(503 if case == "http" else 200, json=body)
 
                     client_type = httpx.AsyncClient
-                    post_body = {"mode": self.mode, "message": message}
+                    post_body = {"mode": self.mode, "message": message, "request_id": f"fixture-{case}"}
                     if self.mode == "account":
                         post_body["conversation_id"] = str(self.conversation.id)
                     with (
@@ -389,3 +514,10 @@ class ConversationRecallTests(unittest.TestCase):
                     self.assertEqual(len(calls), 1)
                     self.assertNotIn(message, "\n".join(log.output) + repr(audit))
                     self.assertNotIn(provider_marker, "\n".join(log.output) + repr(audit) + response.text)
+                    if case == "timeout":
+                        self.assertFalse(self.history)
+                        self.generate.return_value = provider_response("That sounds upsetting.")
+                        retried = self.client.post("/chat", json=post_body)
+                        self.assertEqual(retried.status_code, 200)
+                        self.assertEqual(retried.json()["reply"], "That sounds upsetting.")
+                        self.assert_route(route, "reply_returned", generated=True)

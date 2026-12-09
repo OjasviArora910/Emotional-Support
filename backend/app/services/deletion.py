@@ -2,7 +2,7 @@
 import hashlib
 import re
 import secrets
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from uuid import UUID
 
 from firebase_admin import auth
@@ -14,7 +14,8 @@ from app.db.models import Conversation, DeletionJob, DeletionTombstone, SavedCha
 from app.db.session import make_engine
 from app.services import saved_chat_cache
 
-_RECEIPT_PATTERN = re.compile(r"[A-Za-z0-9_-]{40,64}\Z")
+_RECEIPT_PATTERN = re.compile(r"[A-Za-z0-9_-]{43}\Z")
+DELETION_RECEIPT_RETENTION_DAYS = 30
 
 
 def subject_hash(firebase_uid: str) -> str:
@@ -22,7 +23,9 @@ def subject_hash(firebase_uid: str) -> str:
 
 
 def _receipt_hash(receipt: str) -> str:
-    return hashlib.sha256(receipt.encode("utf-8")).hexdigest()
+    # A separate hash domain revokes legacy client-chosen receipts without
+    # changing or deleting their associated jobs.
+    return hashlib.sha256(b"buddy-account-deletion-status-v2\0" + receipt.encode("ascii")).hexdigest()
 
 
 def ensure_subject_not_deleted(db: Session, firebase_uid: str) -> None:
@@ -41,11 +44,9 @@ def lock_active_user(db: Session, user_id: UUID) -> User:
     return user
 
 
-def start_deletion(db: Session, user: User, request_id: str, receipt: str | None = None) -> tuple[DeletionJob, str]:
+def start_deletion(db: Session, user: User, request_id: str) -> tuple[DeletionJob, str]:
     locked = lock_active_user(db, user.id)
-    receipt = receipt or secrets.token_urlsafe(32)
-    if not _RECEIPT_PATTERN.fullmatch(receipt):
-        raise ValueError("Deletion receipt must be a URL-safe random token.")
+    receipt = secrets.token_urlsafe(32)
     now = datetime.now(timezone.utc)
     digest = subject_hash(locked.firebase_uid)
     job = DeletionJob(
@@ -74,10 +75,12 @@ def delete_firebase_identity(firebase_uid: str) -> None:
 
 
 def _set_error(db: Session, job_id: UUID, store: str, exc: Exception) -> None:
-    job = db.get(DeletionJob, job_id)
-    if job is None:
+    job = db.get(DeletionJob, job_id, with_for_update=True)
+    if job is None or job.status == "complete":
         return
     if store == "postgres":
+        if job.postgres_status == "complete":
+            return
         job.postgres_status = "retry"
     else:
         job.firebase_status = "retry"
@@ -91,7 +94,7 @@ def process_deletion_job(job_id: UUID, firebase_delete=None, engine=None) -> Non
     """Purge PostgreSQL first, then retry Firebase deletion without retaining its UID."""
     firebase_delete = firebase_delete or delete_firebase_identity
     with Session(engine or make_engine()) as db:
-        job = db.get(DeletionJob, job_id)
+        job = db.get(DeletionJob, job_id, with_for_update=True)
         if job is None or job.status == "complete":
             return
         if job.postgres_status != "complete":
@@ -117,8 +120,8 @@ def process_deletion_job(job_id: UUID, firebase_delete=None, engine=None) -> Non
                 _set_error(db, job_id, "postgres", exc)
                 return
 
-        job = db.get(DeletionJob, job_id)
-        if job is None or job.firebase_status == "complete":
+        job = db.get(DeletionJob, job_id, with_for_update=True, populate_existing=True)
+        if job is None or job.firebase_status == "complete" or job.postgres_status != "complete":
             return
         firebase_uid = job.firebase_uid
         if not firebase_uid:
@@ -126,18 +129,12 @@ def process_deletion_job(job_id: UUID, firebase_delete=None, engine=None) -> Non
         job.firebase_attempts += 1
         job.last_attempt_at = datetime.now(timezone.utc)
         job.updated_at = datetime.now(timezone.utc)
-        db.commit()
         try:
             firebase_delete(firebase_uid)
         except auth.UserNotFoundError:
             pass
         except Exception as exc:
-            db.expire_all()
             _set_error(db, job_id, "firebase", exc)
-            return
-        db.expire_all()
-        job = db.get(DeletionJob, job_id)
-        if job is None:
             return
         job.firebase_status = "complete"
         job.firebase_uid = None
@@ -149,7 +146,13 @@ def process_deletion_job(job_id: UUID, firebase_delete=None, engine=None) -> Non
 
 
 def job_for_receipt(db: Session, receipt: str) -> DeletionJob | None:
-    return db.scalar(select(DeletionJob).where(DeletionJob.receipt_hash == _receipt_hash(receipt)))
+    if not _RECEIPT_PATTERN.fullmatch(receipt):
+        return None
+    cutoff = datetime.now(timezone.utc) - timedelta(days=DELETION_RECEIPT_RETENTION_DAYS)
+    return db.scalar(select(DeletionJob).where(
+        DeletionJob.receipt_hash == _receipt_hash(receipt),
+        DeletionJob.created_at > cutoff,
+    ))
 
 
 def public_status(job: DeletionJob) -> dict:
@@ -159,24 +162,10 @@ def public_status(job: DeletionJob) -> dict:
             "postgres": job.postgres_status,
             "audit": job.audit_status,
             "firebase": job.firebase_status,
-            "browser": job.browser_status,
             "backups": job.backup_status,
             "gemini": job.gemini_status,
         },
-        "firebase_attempts": job.firebase_attempts,
-        "last_error_type": job.last_error_type,
     }
-
-
-def mark_browser_cleared(db: Session, receipt: str) -> DeletionJob | None:
-    job = job_for_receipt(db, receipt)
-    if job is None:
-        return None
-    job.browser_status = "complete"
-    job.updated_at = datetime.now(timezone.utc)
-    db.commit()
-    db.refresh(job)
-    return job
 
 
 def process_pending_deletions(limit: int = 50) -> int:
@@ -184,7 +173,7 @@ def process_pending_deletions(limit: int = 50) -> int:
         job_ids = list(db.scalars(
             select(DeletionJob.id)
             .where(DeletionJob.status != "complete")
-            .order_by(DeletionJob.created_at)
+            .order_by(DeletionJob.updated_at, DeletionJob.id)
             .limit(limit)
         ))
     for job_id in job_ids:

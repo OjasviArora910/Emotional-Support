@@ -14,8 +14,6 @@ import { fetchApi } from '../../lib/api';
 type DeletionStatus = {
   status: string;
   stores: Record<string, string>;
-  firebase_attempts: number;
-  last_error_type: string | null;
 };
 
 async function responseJson(response: Response) {
@@ -33,6 +31,9 @@ export default function Settings() {
   const [password, setPassword] = useState('');
   const [confirmation, setConfirmation] = useState('');
   const [receipt, setReceipt] = useState('');
+  const [lookupReceipt, setLookupReceipt] = useState('');
+  const [copied, setCopied] = useState(false);
+  const [signedOut, setSignedOut] = useState(false);
   const [status, setStatus] = useState<DeletionStatus | null>(null);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
@@ -40,24 +41,16 @@ export default function Settings() {
 
   useEffect(() => {
     let active = true;
-    const savedReceipt = window.sessionStorage.getItem('buddy.accountDeletionReceipt');
-    if (savedReceipt) setReceipt(savedReceipt);
+    try {
+      window.sessionStorage.removeItem('buddy.accountDeletionReceipt');
+    } catch {
+      // Older versions used session storage, which the browser may disable.
+    }
     void currentUser()
       .then((user) => { if (active) setProviders(user?.providerData.map((item) => item.providerId) || []); })
       .catch((loadError: unknown) => { if (active) setError(loadError instanceof Error ? loadError.message : 'Could not load your sign-in methods.'); });
     return () => { active = false; };
   }, []);
-
-  async function retry(receiptValue: string) {
-    const body = await responseJson(await fetchApi('/account/deletion/retry', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ receipt: receiptValue }),
-    }, 'account.deletion.retry'));
-    const nextStatus = body as unknown as DeletionStatus;
-    setStatus(nextStatus);
-    if (nextStatus.status === 'complete') window.sessionStorage.removeItem('buddy.accountDeletionReceipt');
-  }
 
   async function requestDeletion(method: 'password' | 'google') {
     setBusy(true);
@@ -73,36 +66,15 @@ export default function Settings() {
         await reauthenticateWithPopup(user, new GoogleAuthProvider());
       }
       const token = await user.getIdToken(true);
-      const randomBytes = new Uint8Array(32);
-      window.crypto.getRandomValues(randomBytes);
-      const newReceipt = btoa(String.fromCharCode(...randomBytes))
-        .replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
-      setReceipt(newReceipt);
-      window.sessionStorage.setItem('buddy.accountDeletionReceipt', newReceipt);
       const started = await responseJson(await fetchApi('/account/deletion', {
         method: 'POST',
         headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ confirmation, receipt: newReceipt }),
+        body: JSON.stringify({ confirmation }),
       }, 'account.deletion.start'));
-      if (started.receipt !== newReceipt) throw new Error('The server did not confirm the deletion receipt.');
+      if (typeof started.receipt !== 'string' || !started.receipt) throw new Error('The server did not return a deletion receipt.');
+      setReceipt(started.receipt);
+      setStatus(started as unknown as DeletionStatus);
       setPassword('');
-      await logout();
-
-      try {
-        const cleared = await responseJson(await fetchApi('/account/deletion/browser-cleared', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ receipt: newReceipt }),
-        }, 'account.deletion.browser_cleared'));
-        setStatus(cleared as unknown as DeletionStatus);
-      } catch {
-        setError('Deletion started. Browser sign-out completed, but its status could not be recorded. Keep the receipt below and retry.');
-      }
-      try {
-        await retry(newReceipt);
-      } catch {
-        setError('Deletion is queued. Keep the receipt below and retry when the service is available.');
-      }
     } catch (requestError) {
       setError(requestError instanceof Error ? requestError.message : 'Could not start account deletion.');
     } finally {
@@ -111,18 +83,19 @@ export default function Settings() {
   }
 
   async function checkStatus() {
-    if (!receipt) return;
+    const receiptValue = receipt || lookupReceipt.trim();
+    if (!receiptValue) return;
     setBusy(true);
     setError('');
+    setStatus(null);
     try {
       const body = await responseJson(await fetchApi('/account/deletion/status', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ receipt }),
+        body: JSON.stringify({ receipt: receiptValue }),
       }, 'account.deletion.status'));
       const nextStatus = body as unknown as DeletionStatus;
       setStatus(nextStatus);
-      if (nextStatus.status === 'complete') window.sessionStorage.removeItem('buddy.accountDeletionReceipt');
     } catch (requestError) {
       setError(requestError instanceof Error ? requestError.message : 'Could not check deletion status.');
     } finally {
@@ -130,16 +103,25 @@ export default function Settings() {
     }
   }
 
-  async function retryDeletion() {
-    if (!receipt) return;
+  async function signOutAfterSaving() {
     setBusy(true);
     setError('');
     try {
-      await retry(receipt);
-    } catch (requestError) {
-      setError(requestError instanceof Error ? requestError.message : 'Could not retry deletion.');
+      await logout();
+      setSignedOut(true);
+    } catch {
+      setError('Could not sign out of this browser. You can try signing out again.');
     } finally {
       setBusy(false);
+    }
+  }
+
+  async function copyReceipt() {
+    try {
+      await navigator.clipboard.writeText(receipt);
+      setCopied(true);
+    } catch {
+      setError('Could not copy the receipt. Select and save it manually.');
     }
   }
 
@@ -174,16 +156,28 @@ export default function Settings() {
           </>
         ) : (
           <>
-            <p role="status">Deletion receipt (save it now; Buddy cannot recover it later):</p>
-            <code>{receipt}</code>
-            <p>Current status: {status?.status || 'queued'}</p>
-            {status && <ul>{Object.entries(status.stores).map(([store, value]) => <li key={store}>{store}: {value}</li>)}</ul>}
+            <p role="status">Save this receipt before signing out. You can use it to check status for 30 days.</p>
+            <code style={{ overflowWrap: 'anywhere' }}>{receipt}</code>
             <div className="memoryActions">
-              <button type="button" onClick={() => void checkStatus()} disabled={busy}>Check status</button>
-              <button type="button" onClick={() => void retryDeletion()} disabled={busy || status?.status === 'complete'}>Retry pending steps</button>
+              <button type="button" onClick={() => void copyReceipt()}>{copied ? 'Copy again' : 'Copy receipt'}</button>
+              {!signedOut && <button type="button" onClick={() => void signOutAfterSaving()} disabled={busy}>Sign out of this browser</button>}
             </div>
+            {copied && <p role="status">Receipt copied.</p>}
+            {signedOut && <p role="status">Signed out of this browser.</p>}
           </>
         )}
+        <h2>Check deletion status</h2>
+        {!receipt && (
+          <label>
+            Deletion receipt
+            <input value={lookupReceipt} onChange={(event) => setLookupReceipt(event.target.value)} autoComplete="off" spellCheck={false} maxLength={64} />
+          </label>
+        )}
+        <div className="memoryActions">
+          <button type="button" onClick={() => void checkStatus()} disabled={busy || !(receipt || lookupReceipt.trim())}>Check status</button>
+        </div>
+        {status && <p role="status">Current status: {status.status}</p>}
+        {status && <ul>{Object.entries(status.stores).map(([store, value]) => <li key={store}>{store}: {value}</li>)}</ul>}
         {busy && <p role="status">Please wait…</p>}
         {error && <p role="alert" className="error">{error}</p>}
       </section>

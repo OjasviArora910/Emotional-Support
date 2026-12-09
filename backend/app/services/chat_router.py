@@ -90,6 +90,7 @@ class ChatReasonCode(str, Enum):
     CLASSIFIER_FAILURE = "classifier_failure"
     CLASSIFIER_RESPONDED = "classifier_responded"
     CRISIS_RESPONSE = "crisis_response"
+    SELF_HARM_SAFETY_CHECK = "self_harm_safety_check"
     HARM_TO_OTHERS = "harm_to_others"
     CONVERSATION_ENGAGEMENT = "conversation_engagement"
     CONVERSATION_STOP = "conversation_stop"
@@ -702,7 +703,7 @@ _VAGUE_FOLLOW_UP = re.compile(
 _HINGLISH = re.compile(
     r"\b(?:mujhe|mereko|mera|meri|mere|padhai|karu|karo|batao|bata|"
     r"kaise|yaad|chahiye|hai|hoon|dost|pariksha|kya|ni|nahi|kerti|"
-    r"mein|pata|pta|gussa|ghussa|usko|unko|dunga|dungi|samajh)\b",
+    r"mein|hun|pata|pta|gussa|ghussa|usse|usko|unhe|unko|dunga|dungi|samajh)\b",
     re.IGNORECASE,
 )
 
@@ -960,6 +961,12 @@ def _fixed_reply(
             "hi": "अभी उस व्यक्ति से दूरी बना लें। अगर किसी को जल्द चोट लगने का खतरा है, तो स्थानीय आपातकालीन सेवाओं को कॉल करें। हो सके तो किसी भरोसेमंद व्यक्ति को बताएं कि क्या हो रहा है।",
             "hinglish": "Abhi us insaan se door ho jao. Agar kisi ko jaldi chot lag sakti hai, local emergency services ko call karo. Ho sake toh kisi bharosemand insaan ko batao ki kya ho raha hai.",
         }[language]
+    if kind == "self_harm_check":
+        return {
+            "en": "That sounds painful. Are you thinking about suicide or hurting yourself right now?",
+            "hi": "लगता है अभी बहुत मुश्किल हो रही है। क्या अभी आपके मन में आत्महत्या या खुद को नुकसान पहुँचाने का खयाल आ रहा है?",
+            "hinglish": "Lagta hai abhi bahut mushkil ho rahi hai. Kya abhi suicide ya khud ko nuksan pahunchane ka khayal aa raha hai?",
+        }[language]
     if kind == "buddy_role":
         return BUDDY_ROLE_RESPONSE[language]
     if kind == "buddy_identity":
@@ -1054,6 +1061,10 @@ def harm_to_others_reply(message: str, language_preference: ChatLanguage | None 
     return _fixed_reply("harm_to_others", message, language_preference)
 
 
+def self_harm_check_reply(message: str, language_preference: ChatLanguage | None = None) -> str:
+    return _fixed_reply("self_harm_check", message, language_preference)
+
+
 def _agent_for_mode(mode: ChatMode) -> ChatAgent:
     return ChatAgent.SIGNED_IN_CHAT if mode == "account" else ChatAgent.QUICK_CHAT
 
@@ -1100,6 +1111,7 @@ def route_chat(
     authenticated: bool,
     crisis: bool = False,
     harm_to_others: bool = False,
+    self_harm_check: bool = False,
     recent_turns: Sequence[dict[str, str]] = (),
     language_preference: ChatLanguage | None = None,
     context_summary: str = "",
@@ -1116,11 +1128,14 @@ def route_chat(
             False,
         )
 
-    if crisis or harm_to_others:
+    if crisis or harm_to_others or self_harm_check:
+        reason = ChatReasonCode.CRISIS_RESPONSE
+        if not crisis:
+            reason = ChatReasonCode.HARM_TO_OTHERS if harm_to_others else ChatReasonCode.SELF_HARM_SAFETY_CHECK
         return ChatDecision(
             _agent_for_mode(mode),
             ChatIntent.CRISIS,
-            ChatReasonCode.HARM_TO_OTHERS if harm_to_others and not crisis else ChatReasonCode.CRISIS_RESPONSE,
+            reason,
             ChatOutcome.CRISIS_RESPONSE,
             False,
         )
