@@ -175,3 +175,10 @@ class DeletionTombstone(Base):
     __tablename__ = "deletion_tombstones"
     subject_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+class SavedChatPurge(Base):
+    """Durable Redis cleanup intent, retained after the conversation is deleted."""
+    __tablename__ = "saved_chat_purges"
+
+    conversation_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
+    user_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)

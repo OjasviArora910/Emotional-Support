@@ -10,3 +10,4 @@ firebase-admin>=6.5,<8
 python-multipart>=0.0.9
 python-dotenv>=1.0,<2
 phonenumbers>=8.13,<10
+redis>=6,<8

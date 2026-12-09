@@ -176,6 +176,7 @@ function ChatInner() {
   const creatingConversation = useRef(false);
   const busyRef = useRef(false);
   const draftRef = useRef('');
+  const savedChatRetries = useRef(new Map<string, { text: string; requestId: string }>());
   const quickHistory = useRef<QuickChatTurn[]>([]);
   const quickArchivedTurnCount = useRef(0);
   const quickContextSummary = useRef('');
@@ -389,7 +390,9 @@ function ChatInner() {
         }
         token = session.access_token;
       }
-      const requestId = newRequestId();
+      const retry = mode === 'account' ? savedChatRetries.current.get(targetConversationId) : undefined;
+      const requestId = retry?.text === text ? retry.requestId : newRequestId();
+      if (mode === 'account') savedChatRetries.current.set(targetConversationId, { text, requestId });
       const response = await fetchApi('/chat', {
         method: 'POST',
         headers: {
@@ -414,6 +417,7 @@ function ChatInner() {
       }, 'chat.send');
       const body = await response.json();
       if (!response.ok) throw new Error(body.detail || 'Could not send message.');
+      if (mode === 'account') savedChatRetries.current.delete(targetConversationId);
       const updatedMessages = [...next, { role: 'assistant' as const, content: body.reply }];
       if (mode === 'quick' && contextGeneration === quickContextGeneration.current) {
         const nextTranscript: QuickChatTurn[] = [
@@ -550,6 +554,7 @@ function ChatInner() {
           headers: { Authorization: `Bearer ${session.access_token}` },
         }, 'chat.delete_conversation');
         if (!response.ok) throw new Error('Could not delete this conversation.');
+        savedChatRetries.current.delete(targetId);
         const remaining = conversations.filter((item) => item.id !== targetId);
         setConversations(remaining);
         if (activeConversation.current !== targetId) return;
@@ -659,6 +664,7 @@ function ChatInner() {
 
   async function logout() {
     cancelSpeechRecording();
+    savedChatRetries.current.clear();
     await authClient().auth.signOut();
     router.push('/');
   }

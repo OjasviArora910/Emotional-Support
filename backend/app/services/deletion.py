@@ -10,8 +10,9 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.auth.firebase_auth import firebase_app
-from app.db.models import DeletionJob, DeletionTombstone, User
+from app.db.models import Conversation, DeletionJob, DeletionTombstone, SavedChatPurge, User
 from app.db.session import make_engine
+from app.services import saved_chat_cache
 
 _RECEIPT_PATTERN = re.compile(r"[A-Za-z0-9_-]{40,64}\Z")
 
@@ -97,6 +98,14 @@ def process_deletion_job(job_id: UUID, firebase_delete=None, engine=None) -> Non
             try:
                 user = db.scalar(select(User).where(User.firebase_uid == job.firebase_uid).with_for_update())
                 if user is not None:
+                    if saved_chat_cache.configured():
+                        redis = saved_chat_cache.client()
+                        for conversation_id in db.scalars(select(Conversation.id).where(Conversation.user_id == user.id)):
+                            saved_chat_cache.purge(redis, user.id, conversation_id)
+                        cleanup_jobs = db.scalars(select(SavedChatPurge).where(SavedChatPurge.user_id == user.id).with_for_update())
+                        for cleanup in cleanup_jobs:
+                            saved_chat_cache.purge(redis, user.id, cleanup.conversation_id)
+                            db.delete(cleanup)
                     db.delete(user)
                 db.flush()
                 job.postgres_status = "complete"
