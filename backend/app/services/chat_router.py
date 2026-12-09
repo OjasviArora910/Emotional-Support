@@ -79,7 +79,6 @@ class ChatReasonCode(str, Enum):
     AMBIGUOUS_MESSAGE = "ambiguous_message"
     CLASSIFIER_CLARIFY = "classifier_clarify"
     CLASSIFIER_FAILURE = "classifier_failure"
-    CLASSIFIER_OUT_OF_SCOPE = "classifier_out_of_scope"
     CLASSIFIER_RESPONDED = "classifier_responded"
     CRISIS_RESPONSE = "crisis_response"
     BUDDY_ABOUT_INFO = "buddy_about_info"
@@ -582,13 +581,6 @@ _VAGUE_FOLLOW_UP = re.compile(
     r"what should i do about it\??|it got worse\.?|now what\??|"
     r"phir kya\??|uska kya\??|ab kya\??|"
     r"अब क्या\??|फिर क्या\??|उसका क्या\??)\s*$",
-    re.IGNORECASE,
-)
-_AMBIGUOUS = re.compile(
-    r"^\s*(?:what should i do|should i do it|is that okay|"
-    r"can you help(?: me)?|i need advice|i'm not sure what to do|"
-    r"not sure what to do|kya karu|kya karoon|mujhe samajh nahi aa raha|"
-    r"मुझे समझ नहीं आ रहा|क्या करूँ)\s*[?.!]*$",
     re.IGNORECASE,
 )
 _HINGLISH = re.compile(
@@ -1251,15 +1243,6 @@ def route_chat(
             ChatOutcome.CLARIFY,
             False,
             fixed_reply("clarify"),
-        )
-
-    if _AMBIGUOUS.fullmatch(message):
-        return ChatDecision(
-            _agent_for_mode(mode),
-            ChatIntent.AMBIGUOUS,
-            ChatReasonCode.AMBIGUOUS_MESSAGE,
-            ChatOutcome.CLASSIFY,
-            False,
         )
 
     return ChatDecision(
