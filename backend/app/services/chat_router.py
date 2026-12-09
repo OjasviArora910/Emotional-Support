@@ -411,6 +411,25 @@ _EMOTIONAL_SUPPORT = re.compile(
     r"|[\u0900-\u097f]*(?:उदास|तनाव|अकेला|अकेली|परेशान|बात करना चाहता)",
     re.IGNORECASE,
 )
+_CLEAR_SUPPORT_REQUEST = re.compile(
+    r"^\s*(?:i (?:just )?(?:need|want) to get this off my chest|"
+    r"i (?:just )?(?:need|want) someone to listen|"
+    r"can i (?:get something off my chest|vent about [^.?!\n]+)|"
+    r"(?:can|could) you reassure me(?: about [^.?!\n]+)?|"
+    r"bas meri baat sun lo|बस मेरी बात सुन लो)[.!?।]*\s*$",
+    re.IGNORECASE,
+)
+_CONTINUE_EXCHANGE = re.compile(
+    r"^\s*(?:go on|tell me more|aur batao|और बताओ)[.!?।]*\s*$",
+    re.IGNORECASE,
+)
+_REPEATED_REPLY_COMPLAINT = re.compile(
+    r"^\s*(?:you (?:keep repeating|repeated) (?:yourself|the same (?:thing|answer|question))|"
+    r"why (?:are you repeating|do you keep repeating) yourself|"
+    r"tum (?:baar baar|bar bar) wahi baat bol rahe ho|"
+    r"आप बार बार वही बात कह रहे हैं)[.!?।]*\s*$",
+    re.IGNORECASE,
+)
 _REFLECTION_REQUEST = re.compile(
     r"\bwhat do you think about (?:my|our)\b"
     r"|\b(?:help me|can you help me) reflect on\b"
@@ -431,6 +450,7 @@ _SOCIAL_CONVERSATION = re.compile(
     r"(?:cutie(?: pie)?|sweet|sweetheart|cute|kind|lovely|nice|awesome|the best|good listener)"
     r"|thanks?(?:\s+(?:so much|a lot))?"
     r"|thank you(?:\s+so much)?"
+    r"|(?:haha[, ]+)?that made me (?:laugh|smile)"
     r"|nice (?:talking|chatting) (?:to|with) you"
     r"|i (?:like|love) (?:talking|chatting) with you"
     r"|tum(?: bahut)? (?:achhe|acche|cute|sweet) ho"
@@ -616,6 +636,7 @@ def _has_supported_context_text(message: str) -> bool:
         _SOCIAL_CONVERSATION.fullmatch(message)
         or _CONVERSATIONAL_CONTEXT_REPLY.fullmatch(message)
         or _PLANNING_REQUEST.search(message)
+        or _CLEAR_SUPPORT_REQUEST.fullmatch(message)
         or _EMOTIONAL_SUPPORT.search(message)
         or _REFLECTION_REQUEST.search(message)
         or _CHECK_IN.fullmatch(message)
@@ -627,6 +648,7 @@ def _has_supported_context_text(message: str) -> bool:
         not _out_of_scope_task(message)
         or bool(
             _PLANNING_REQUEST.search(message)
+            or _CLEAR_SUPPORT_REQUEST.fullmatch(message)
             or _EMOTIONAL_SUPPORT.search(message)
             or _REFLECTION_REQUEST.search(message)
             or _CHECK_IN.fullmatch(message)
@@ -827,6 +849,11 @@ def _response_decision(
     )
 
 
+def is_conversation_continuation(message: str) -> bool:
+    """Identify brief replies that can use the current conversation's history."""
+    return bool(_CONTINUE_EXCHANGE.fullmatch(message))
+
+
 def route_chat(
     *,
     mode: ChatMode,
@@ -917,7 +944,10 @@ def route_chat(
 
     has_planning_context = bool(_PLANNING_CONTEXT.search(message))
     has_planning_request = bool(_PLANNING_REQUEST.search(message))
-    has_emotional_support = bool(_EMOTIONAL_SUPPORT.search(message))
+    has_emotional_support = bool(
+        _CLEAR_SUPPORT_REQUEST.fullmatch(message)
+        or _EMOTIONAL_SUPPORT.search(message)
+    )
     has_reflection = bool(_REFLECTION_REQUEST.search(message))
     has_check_in = bool(_CHECK_IN.fullmatch(message))
     homework_task = bool(
@@ -1088,7 +1118,7 @@ def route_chat(
             fixed_reply("clarify"),
         )
 
-    if mode == "quick" and _SOCIAL_CONVERSATION.fullmatch(message):
+    if _SOCIAL_CONVERSATION.fullmatch(message):
         return _response_decision(
             mode,
             ChatIntent.CONVERSATION,
@@ -1134,6 +1164,14 @@ def route_chat(
             requires_context=False,
         )
 
+    if _CONTINUE_EXCHANGE.fullmatch(message) and _has_supported_quick_context(
+        recent_turns, context_summary=context_summary, active_topic=active_topic,
+    ):
+        return _response_decision(
+            mode, ChatIntent.CONTEXTUAL_FOLLOW_UP,
+            reason=ChatReasonCode.CONTEXTUAL_FOLLOW_UP, requires_context=False,
+        )
+
     if mode == "quick" and _CONTEXTUAL_ACTION_REQUEST.fullmatch(message):
         if _has_supported_quick_context(
             quick_history,
@@ -1158,6 +1196,9 @@ def route_chat(
                 else "context_request"
             ),
         )
+
+    if _REPEATED_REPLY_COMPLAINT.fullmatch(message):
+        return _response_decision(mode, ChatIntent.CONVERSATION, requires_context=False)
 
     if has_planning_request:
         return _response_decision(
@@ -1247,6 +1288,10 @@ async def classify_ambiguous_request(
                     "'check for me', but it must not turn a standalone out-of-scope request "
                     "into an allowed one. Buddy supports "
                     "emotional support, reflection, check-ins, and practical planning. "
+                    "Use conversation for personal anecdotes, banter, and feedback about "
+                    "Buddy's replies. A description of a difficult experience can be "
+                    "emotional_support even when it has no explicit question. "
+                    "Use emotional_support for a request to listen or offer reassurance. "
                     "Standalone factual Q&A, tutoring, homework solutions, calculations, "
                     "coding, live lookups, operating external services, and external "
                     "actions are out of scope. Use mixed_planning or mixed_support only "

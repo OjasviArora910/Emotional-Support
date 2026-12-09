@@ -1,0 +1,122 @@
+[
+  {
+    "name": "Venting",
+    "mode": "quick",
+    "history": [
+      {
+        "role": "user",
+        "content": "My shift was running late when a customer snapped at me."
+      },
+      {
+        "role": "assistant",
+        "content": "That sounds like a rough end to the shift."
+      }
+    ],
+    "message": "I just need to get this off my chest."
+  },
+  {
+    "name": "Overwhelmed",
+    "mode": "account",
+    "history": [
+      {
+        "role": "user",
+        "content": "I have to move Saturday. The movers are booked, but nothing is packed."
+      },
+      {
+        "role": "assistant",
+        "content": "The movers are sorted. It's the packing that's left."
+      }
+    ],
+    "message": "I feel overwhelmed looking at all this stuff."
+  },
+  {
+    "name": "Reassurance",
+    "mode": "quick",
+    "history": [
+      {
+        "role": "user",
+        "content": "I sent my friend a message to clear the air this morning."
+      },
+      {
+        "role": "assistant",
+        "content": "Sending it took some effort after that argument."
+      }
+    ],
+    "message": "Can you reassure me about the silence?"
+  },
+  {
+    "name": "Plan",
+    "mode": "account",
+    "history": [
+      {
+        "role": "user",
+        "content": "I have one free hour Sunday to make lunches for the week. I have rice and lentils."
+      },
+      {
+        "role": "assistant",
+        "content": "An hour gives you a clear stopping point."
+      }
+    ],
+    "message": "Help me make a simple plan for that hour."
+  },
+  {
+    "name": "Short follow-up",
+    "mode": "account",
+    "history": [
+      {
+        "role": "user",
+        "content": "Help me plan packing for Saturday. I have only two boxes."
+      },
+      {
+        "role": "assistant",
+        "content": "Start with one box for things you'll need that night. Want to work out what goes into it?"
+      }
+    ],
+    "message": "Aur batao."
+  },
+  {
+    "name": "Repetition",
+    "mode": "quick",
+    "history": [
+      {
+        "role": "user",
+        "content": "I feel embarrassed that I froze when they asked for my opinion. It was the silence that got me."
+      },
+      {
+        "role": "assistant",
+        "content": "Which part felt most embarrassing?"
+      }
+    ],
+    "message": "You keep repeating yourself."
+  },
+  {
+    "name": "Hinglish",
+    "mode": "quick",
+    "history": [
+      {
+        "role": "user",
+        "content": "Aaj ghar aate hi papa ne marks ki baat shuru kar di."
+      },
+      {
+        "role": "assistant",
+        "content": "Ghar pahunchte hi marks ki baat hona kaafi tiring laga hoga."
+      }
+    ],
+    "message": "Bas meri baat sun lo."
+  },
+  {
+    "name": "Banter",
+    "mode": "quick",
+    "history": [
+      {
+        "role": "user",
+        "content": "My cat sat on the only clean shirt."
+      },
+      {
+        "role": "assistant",
+        "content": "Apparently it came with a reserved seat."
+      }
+    ],
+    "message": "Haha, that made me laugh."
+  }
+]
