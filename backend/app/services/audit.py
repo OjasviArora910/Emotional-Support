@@ -263,10 +263,3 @@ def persist_request(context: AuditContext, engine=None) -> bool:
         )
         db.commit()
     return True
-
-
-def persist_anonymous_request(context: AuditContext) -> bool:
-    """Keep anonymous requests, but never let a deleted actor be relabeled anonymous."""
-    if context.actor_user_id is not None:
-        return False
-    return persist_request(context)
