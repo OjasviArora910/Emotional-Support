@@ -295,7 +295,7 @@ class MemoryAndIsolationTests(unittest.TestCase):
             def add(self, _): pass
         db = Db()
         captured = []
-        async def model(messages, memories=(), past_excerpts=(), followup=None, display_name=None):
+        async def model(messages, memories=(), past_excerpts=(), followup=None, display_name=None, language_preference=None):
             captured.append((messages, list(memories), list(past_excerpts)))
             return "Your dog's name is Miso."
         client = TestClient(main.app)
@@ -333,7 +333,7 @@ class MemoryAndIsolationTests(unittest.TestCase):
         client = TestClient(main.app); db = Db(); captured = []
         client.app.dependency_overrides[main.optional_chat_user] = lambda: user
         client.app.dependency_overrides[main.get_db] = lambda: db
-        async def model(messages, memories=(), past_excerpts=(), followup=None, display_name=None):
+        async def model(messages, memories=(), past_excerpts=(), followup=None, display_name=None, language_preference=None):
             captured.append(list(memories)); return "I don't have that detail."
         try:
             for enabled, retrieved in ((False, []), (True, [])):

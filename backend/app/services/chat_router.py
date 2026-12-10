@@ -13,6 +13,7 @@ from app.services.gemini_client import post_json
 
 ChatMode = Literal["quick", "account"]
 ChatLanguage = Literal["en", "hi", "hinglish"]
+ReplyLanguageState = Literal["en", "hi", "hinglish", "not_en", "not_hi", "not_hinglish", "auto"]
 QUICK_CHAT_CONTEXT_MAX_TURNS = 12
 QUICK_CHAT_CONTEXT_MAX_CHARS = 6000
 QUICK_CHAT_SUMMARY_MAX_CHARS = 2400
@@ -569,14 +570,47 @@ _CONVERSATIONAL_CONTEXT_REPLY = re.compile(
     r"(?:this|the)\s+(?:conversation|chat)\b.*)\s*[.!?]*\s*$",
     re.IGNORECASE,
 )
-_LANGUAGE_PREFERENCE = re.compile(
-    r"\b(?:reply|respond|answer|speak|talk)\s+(?:to me\s+)?(?:in|using)\s+"
-    r"(english|hindi|hinglish)\b"
-    r"|\buse\s+(english|hindi|hinglish)\b"
-    r"|\b(english|hindi|hinglish)\s+mein\s+(?:reply|jawab|baat|bol(?:na)?)\b"
-    r"|(?:अंग्रेज़ी|अंग्रेजी|हिंदी|हिंग्लिश)\s+में\s+(?:जवाब|बात|बोल)",
+_LANGUAGE_NAMES = {
+    "english": "en", "अंग्रेज़ी": "en", "अंग्रेजी": "en",
+    "hindi": "hi", "हिंदी": "hi", "हिन्दी": "hi",
+    "hinglish": "hinglish", "हिंग्लिश": "hinglish",
+}
+_LANGUAGE_NAME = "|".join(_LANGUAGE_NAMES)
+_REPLY_VERB = (
+    r"(?:reply|respond|answer|speak|talk)(?:\s+to me)?\s+(?:in|using)"
+    r"|(?:switch(?: back)?|go back|change)\s+to|use"
+)
+_ROMAN_REPLY_VERB = r"(?:reply|jawab(?:\s+do)?|baat(?:\s+karo)?|bol(?:o|na)?)"
+_SCRIPT_REPLY_VERB = r"(?:जवाब(?:\s+दो)?|बात(?:\s+करो)?|बोल(?:ो|ना)?)"
+_LANGUAGE_DIRECTIVE = re.compile(
+    rf"\b(?:(?P<neg>don['’]t|do not|never)\s+)?(?:{_REPLY_VERB})\s+(?P<en>{_LANGUAGE_NAME})(?![\w\u0900-\u097f])"
+    rf"|\b(?P<roman>{_LANGUAGE_NAME})\s+(?:mein|me)\s+(?:(?P<roman_neg>mat|nahi)\s+)?{_ROMAN_REPLY_VERB}\b"
+    r"(?:(?P<roman_after>\s+(?:mat|nahi)\s+(?:do|karo|bolo))\b)?"
+    rf"|(?P<script>{_LANGUAGE_NAME})\s+में\s+(?:(?P<script_neg>मत|नहीं)\s+)?{_SCRIPT_REPLY_VERB}"
+    r"(?P<script_after>\s+(?:मत|नहीं)\s+(?:दो|करो|बोलो))?",
     re.IGNORECASE,
 )
+_LANGUAGE_CLEAR = re.compile(
+    r"\b(?:clear|reset|forget)\s+(?:my |the )?(?:reply )?language preference\b"
+    r"|\b(?:match my language|switch back to auto(?:matic)?(?: language detection)?)\b",
+    re.IGNORECASE,
+)
+_ONE_REPLY = re.compile(
+    r"\b(?:for (?:this|one|the next) (?:reply|response|answer|message)"
+    r"|just this (?:once|time|reply|response|answer)"
+    r"|this (?:once|time|reply|response|answer) only|only (?:for )?this (?:reply|time)|this once|this time)\b"
+    r"|(?:सिर्फ|बस)\s+इस\s+बार|\bbas\s+is\s+baar\b",
+    re.IGNORECASE,
+)
+_LANGUAGE_FILLER = re.compile(
+    r"(?:(?:[\s,.!।?;:]+)|\b(?:please|and|instead|from now on|going forward|"
+    r"in this chat|for now|just|only|for|this)\b|(?:कृपया|प्लीज़))*",
+    re.IGNORECASE,
+)
+_LANGUAGE_NEUTRAL_REPLY = re.compile(
+    r"\W*(?:ok(?:ay)?|yes|no|yep|sure|hmm|yeah|haan|han|हाँ|हां)\W*", re.IGNORECASE,
+)
+LANGUAGE_HISTORY_CANDIDATE = rf"{_LANGUAGE_NAME}|\mlanguage\M|\mauto(matic)?\M"
 _CONTEXTUAL_FOLLOW_UP = re.compile(
     r"^\s*(?:i mean|i meant|what i mean is|what i meant was|"
     r"i was referring to|more specifically)\b.{1,120}[.!?]*\s*$",
@@ -706,7 +740,7 @@ _VAGUE_FOLLOW_UP = re.compile(
 _HINGLISH = re.compile(
     r"\b(?:mujhe|mereko|mera|meri|mere|padhai|karu|karo|batao|bata|"
     r"kaise|yaad|chahiye|hai|hoon|dost|pariksha|kya|ni|nahi|kerti|"
-    r"mein|hun|pata|pta|gussa|ghussa|usse|usko|unhe|unko|dunga|dungi|samajh)\b",
+    r"mein|hun|pata|pta|gussa|ghussa|usse|usko|unhe|unko|dunga|dungi|samajh|haal\s+chaal)\b",
     re.IGNORECASE,
 )
 
@@ -835,7 +869,8 @@ def _has_supported_quick_context(
         if turn.get("role") != "user":
             continue
         message = turn.get("content", "")
-        if _GREETING.fullmatch(message) or _CASUAL_CHECK_IN.fullmatch(message) or detect_language_preference(message):
+        directive = language_directive(message)
+        if _GREETING.fullmatch(message) or _CASUAL_CHECK_IN.fullmatch(message) or (directive and directive.standalone):
             continue
         if _has_supported_context_text(message):
             return True
@@ -843,51 +878,75 @@ def _has_supported_quick_context(
     return bool(context_summary and _has_supported_context_text(context_summary))
 
 
-def detect_language_preference(message: str) -> ChatLanguage | None:
-    match = _LANGUAGE_PREFERENCE.search(message)
-    if not match:
-        devanagari = message.lower()
-        if "अंग्रेज़ी" in devanagari or "अंग्रेजी" in devanagari:
-            return "en"
-        if "हिंग्लिश" in devanagari:
-            return "hinglish"
-        if "हिंदी" in devanagari:
-            return "hi"
+@dataclass(frozen=True)
+class LanguageDirective:
+    state: ReplyLanguageState
+    once: bool
+    standalone: bool
+
+
+def language_directive(message: str) -> LanguageDirective | None:
+    matches = list(_LANGUAGE_DIRECTIVE.finditer(message))
+    clear = _LANGUAGE_CLEAR.search(message)
+    if not matches and not clear:
         return None
-    requested = next((value for value in match.groups() if value), "").lower()
-    if requested == "english":
-        return "en"
-    if requested == "hindi":
-        return "hi"
-    if requested == "hinglish":
-        return "hinglish"
-    matched_text = match.group(0)
-    if "हिंग्लिश" in matched_text:
-        return "hinglish"
-    if "हिंदी" in matched_text:
-        return "hi"
-    if "अंग्रेज़ी" in matched_text or "अंग्रेजी" in matched_text:
-        return "en"
+    positive = None
+    excluded = None
+    for match in matches:
+        language = _LANGUAGE_NAMES[(match["en"] or match["roman"] or match["script"]).casefold()]
+        if any(match[name] for name in ("neg", "roman_neg", "roman_after", "script_neg", "script_after")):
+            excluded = language
+            if positive == language:
+                positive = None
+        elif language != excluded:
+            positive = language
+    state = positive or (f"not_{excluded}" if excluded else "auto")
+    if clear and (not matches or clear.start() > matches[-1].start()):
+        state = "auto"
+    remainder = _ONE_REPLY.sub("", _LANGUAGE_CLEAR.sub("", _LANGUAGE_DIRECTIVE.sub("", message)))
+    return LanguageDirective(state, bool(_ONE_REPLY.search(message)), bool(_LANGUAGE_FILLER.fullmatch(remainder)))
+
+
+def ongoing_reply_language(
+    message: str,
+    recent_turns: Sequence[dict[str, str]],
+    fallback: ReplyLanguageState | None = None,
+) -> ReplyLanguageState | None:
+    directive = language_directive(message)
+    if directive and not directive.once:
+        return directive.state
+    if fallback is not None:
+        return fallback
+    for turn in reversed(recent_turns):
+        if turn.get("role") == "user":
+            prior = language_directive(turn.get("content", ""))
+            if prior and not prior.once:
+                return prior.state
     return None
 
 
 def resolve_language_preference(
     message: str,
     recent_turns: Sequence[dict[str, str]],
-    fallback: ChatLanguage | None = None,
-) -> ChatLanguage | None:
-    current_preference = detect_language_preference(message)
-    if current_preference:
-        return current_preference
-    if fallback:
-        return fallback
-    for turn in reversed(recent_turns):
-        if turn.get("role") != "user":
-            continue
-        preference = detect_language_preference(turn.get("content", ""))
-        if preference:
-            return preference
-    return None
+    fallback: ReplyLanguageState | None = None,
+) -> ChatLanguage:
+    directive = language_directive(message)
+    state = directive.state if directive else ongoing_reply_language(message, recent_turns, fallback)
+    if state in ("en", "hi", "hinglish"):
+        return state
+    context_languages = (
+        detect_reply_language(turn["content"]) for turn in reversed(recent_turns)
+        if turn.get("content") and not language_directive(turn["content"])
+        and not _LANGUAGE_NEUTRAL_REPLY.fullmatch(turn["content"])
+    )
+    if (directive and directive.standalone) or _LANGUAGE_NEUTRAL_REPLY.fullmatch(message):
+        language = next(context_languages, "en")
+    else:
+        language = detect_reply_language(message)
+    if state == f"not_{language}":
+        return next((prior for prior in context_languages if prior != language),
+                    "hinglish" if language == "en" else "en")
+    return language
 
 
 def detect_reply_language(message: str) -> ChatLanguage:
@@ -916,11 +975,23 @@ def _fixed_reply(
             "hi": "क्या आप इसे दूसरे शब्दों में कह सकते हैं?",
             "hinglish": "Kya aap ise doosre words mein keh sakte hain?",
         }[language]
+    if kind == "language_auto":
+        return {
+            "en": "Sure, I'll follow the language you use.",
+            "hi": "ज़रूर, आप जिस भाषा में लिखेंगे, मैं उसी में जवाब दूँगा।",
+            "hinglish": "Sure, aap jis language mein likhenge, main usi mein reply karunga.",
+        }[language]
+    if kind == "language_once":
+        return {"en": "Sure, in English for this reply.", "hi": "ज़रूर, यह जवाब हिंदी में है।",
+                "hinglish": "Sure, yeh reply Hinglish mein hai."}[language]
+    if kind == "language_exclusion":
+        return {"en": "Sure, I'll reply in English.", "hi": "ज़रूर, मैं हिंदी में जवाब दूँगा।",
+                "hinglish": "Sure, main Hinglish mein reply karunga."}[language]
     if kind == "language_preference":
         return {
-            "en": "Sure, I'll reply in English in this Quick Chat.",
-            "hi": "ज़रूर, मैं इस Quick Chat में हिंदी में जवाब दूँगा।",
-            "hinglish": "Sure, main is Quick Chat mein Hinglish mein reply karunga.",
+            "en": "Sure, I'll reply in English in this chat.",
+            "hi": "ज़रूर, मैं इस चैट में हिंदी में जवाब दूँगा।",
+            "hinglish": "Sure, main is chat mein Hinglish mein reply karunga.",
         }[language]
     if kind == "buddy_internals":
         return {
@@ -1035,6 +1106,22 @@ def _fixed_reply(
     return CLARIFICATION_RESPONSE
 
 
+def language_acknowledgment(directive: LanguageDirective, language: ChatLanguage) -> str:
+    if directive.state == "auto":
+        kind = "language_auto"
+    elif directive.once:
+        kind = "language_once"
+    elif directive.state.startswith("not_"):
+        kind = "language_exclusion"
+    else:
+        kind = "language_preference"
+    return _fixed_reply(kind, "", language)
+
+
+def greeting_reply(language: ChatLanguage) -> str:
+    return _fixed_reply("greeting", "", language)
+
+
 def fixed_clarification_reply(message: str, language_preference: ChatLanguage | None = None) -> str:
     return _fixed_reply("clarify", message, language_preference)
 
@@ -1120,6 +1207,7 @@ def route_chat(
     context_summary: str = "",
     active_topic: str = "",
     session_recall_available: bool = False,
+    resolved_language: ChatLanguage | None = None,
 ) -> ChatDecision:
     """Choose a handler using verified auth, selected mode, and narrow local rules."""
     if mode == "account" and not authenticated:
@@ -1144,7 +1232,7 @@ def route_chat(
         )
 
     quick_history = recent_turns if mode == "quick" else ()
-    preferred_language = resolve_language_preference(message, quick_history, language_preference)
+    preferred_language = resolved_language or resolve_language_preference(message, recent_turns, language_preference)
 
     def fixed_reply(kind: str) -> str:
         return _fixed_reply(kind, message, preferred_language)
@@ -1436,19 +1524,15 @@ def route_chat(
             ),
         )
 
-    preference_remainder = _LANGUAGE_PREFERENCE.sub("", message)
-    if (
-        mode == "quick"
-        and preferred_language
-        and re.fullmatch(r"[\s,.!।?]*(?:please[\s,.!।?]*)?", preference_remainder, re.IGNORECASE)
-    ):
+    directive = language_directive(message)
+    if directive and directive.standalone:
         return ChatDecision(
-            ChatAgent.QUICK_CHAT,
+            _agent_for_mode(mode),
             ChatIntent.LANGUAGE_PREFERENCE,
             ChatReasonCode.LANGUAGE_PREFERENCE,
             ChatOutcome.FIXED_PREFERENCE,
             False,
-            fixed_reply("language_preference"),
+            language_acknowledgment(directive, preferred_language),
         )
 
     if (
@@ -1742,7 +1826,7 @@ def resolve_classifier_decision(
             active_topic=active_topic,
         )
     )
-    preferred_language = resolve_language_preference(message, recent_turns, language_preference)
+    preferred_language = language_preference or resolve_language_preference(message, recent_turns)
     if result.confidence < 0.6 or result.intent == "uncertain":
         return ChatDecision(
             ChatAgent.INVALID_REQUEST,

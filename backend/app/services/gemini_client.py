@@ -9,6 +9,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from app.services import telemetry
 from app.services.audit import record_budget_rejection, record_gemini_operation
 
 Purpose = Literal["chat", "title", "memory", "embedding", "classifier"]
@@ -22,6 +23,7 @@ _PURPOSE_KEYS = {
     "classifier": "GEMINI_CLASSIFIER_API_KEY",
 }
 _MODEL_PATTERN = re.compile(r"[A-Za-z0-9._-]+\Z")
+_TELEMETRY_MODEL = re.compile(r"gemini-\d{1,3}(?:[.-]\d{1,4}){0,4}(?:-(?:flash|pro|lite|preview|exp|\d{1,4})){0,8}")
 DEFAULT_DAILY_CALL_LIMIT = 1000
 _PROMPT_SAFETY_REASONS = {"SAFETY", "BLOCKLIST", "PROHIBITED_CONTENT", "IMAGE_SAFETY"}
 _CANDIDATE_SAFETY_REASONS = _PROMPT_SAFETY_REASONS | {"SPII"}
@@ -162,6 +164,29 @@ async def post_json(
     payload: dict,
     timeout: float,
 ) -> httpx.Response:
+    if purpose not in {"chat", "classifier"} or not telemetry.trace.get_current_span().is_recording():
+        return await _post_json(purpose, operation, model, payload, timeout)
+    with telemetry.span(
+        "buddy.gemini.generation" if purpose == "chat" else "buddy.gemini.classification",
+        {
+            "buddy.operation": operation,
+            "buddy.outcome": "error",
+            "buddy.prompt_version": "reply-v2" if purpose == "chat" else "classifier-v1",
+        },
+        kind=telemetry.trace.SpanKind.CLIENT,
+    ) as provider_span:
+        if _TELEMETRY_MODEL.fullmatch(model):
+            provider_span.set_attribute("buddy.model", model)
+        return await _post_json(purpose, operation, model, payload, timeout)
+
+
+async def _post_json(
+    purpose: Purpose,
+    operation: Operation,
+    model: str,
+    payload: dict,
+    timeout: float,
+) -> httpx.Response:
     """POST JSON only to the fixed Gemini host, without following redirects."""
     url = _endpoint(model, operation)
     _reject_tool_declarations(payload)
@@ -175,6 +200,8 @@ async def post_json(
                 _daily_call_limiter.reserve(_configured_daily_call_limit())
             except GeminiDailyCallLimitExceeded:
                 record_budget_rejection(purpose)
+                if purpose in {"chat", "classifier"}:
+                    telemetry.trace.get_current_span().set_attribute("buddy.outcome", "quota_rejected")
                 raise
             response = await client.post(url, headers={"x-goog-api-key": key}, json=payload)
             response.raise_for_status()
@@ -192,6 +219,9 @@ async def post_json(
             record_gemini_operation(operation, model, "invalid_response", getattr(response, "status_code", None), None, int((time.monotonic() - started) * 1000), purpose=purpose)
             raise GeminiMalformedResponse("Invalid Gemini response.") from exc
         usage = body.get("usageMetadata")
+        version = body.get("modelVersion")
+        if purpose in {"chat", "classifier"} and isinstance(version, str) and _TELEMETRY_MODEL.fullmatch(version):
+            telemetry.trace.get_current_span().set_attribute("buddy.model_version", version)
         record_gemini_operation(
             operation, model, outcome, getattr(response, "status_code", None),
             usage if isinstance(usage, dict) else None,

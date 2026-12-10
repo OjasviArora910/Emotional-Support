@@ -223,6 +223,13 @@ def queued_member(redis):
     return members[0] if members else None
 
 
+def queue_snapshot(redis):
+    """Read size and oldest enqueue score atomically without fetching any exchanges."""
+    with redis.pipeline() as pipeline:
+        pending, oldest = pipeline.zcard(QUEUE).zrange(QUEUE, 0, 0, withscores=True).execute()
+    return pending, oldest[0][1] if oldest else None
+
+
 _ACKNOWLEDGE = """
 redis.call('HDEL', KEYS[1], ARGV[1])
 redis.call('ZREM', KEYS[2], ARGV[2])

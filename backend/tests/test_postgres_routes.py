@@ -47,7 +47,7 @@ class PostgreSQLRouteTests(unittest.TestCase):
         main.app.dependency_overrides[verified_firebase_claims] = lambda: claims
         main.app.dependency_overrides[verified_firebase_uid] = lambda: claims["uid"]
 
-        async def mocked_gemini(messages, memories=(), past_excerpts=(), followup=None, display_name=None):
+        async def mocked_gemini(messages, memories=(), past_excerpts=(), followup=None, display_name=None, language_preference=None):
             captured.append((list(messages), list(memories), list(past_excerpts)))
             return "I have a relevant detail from an earlier chat." if past_excerpts else "I don't have that detail yet."
 
@@ -194,7 +194,7 @@ class PostgreSQLRouteTests(unittest.TestCase):
         main.app.dependency_overrides[verified_firebase_claims] = lambda: claims
         main.app.dependency_overrides[verified_firebase_uid] = lambda: claims["uid"]
 
-        async def mocked_gemini(messages, memories=(), past_excerpts=(), followup=None, display_name=None):
+        async def mocked_gemini(messages, memories=(), past_excerpts=(), followup=None, display_name=None, language_preference=None):
             facts = [memory.content for memory in memories]
             captured.append((facts, messages[-1]["content"]))
             return next((fact for fact in facts if "dog's name" in fact), "I don't have that detail.")
@@ -328,7 +328,7 @@ class PostgreSQLRouteTests(unittest.TestCase):
             async def __aexit__(self, *_): return None
             async def post(self, *_args, **_kwargs): return ProviderResponse()
 
-        async def mocked_gemini(messages, memories=(), past_excerpts=(), followup=None, display_name=None):
+        async def mocked_gemini(messages, memories=(), past_excerpts=(), followup=None, display_name=None, language_preference=None):
             facts = [memory.content for memory in memories]
             captured.append((messages[-1]["content"], facts))
             return "I remember your crop disease detection project." if facts else "I don't have that detail."
@@ -415,7 +415,7 @@ class PostgreSQLRouteTests(unittest.TestCase):
                     item = {"content": "My cat's name is Prii", "category": "relationships", "sensitive": False, "confidence": .99, "evidence": "My cat's name is Prii"}
                 generated = {"memories": [item] if item else []}
                 return ProviderResponse({"candidates": [{"content": {"parts": [{"text": json.dumps(generated)}]}}]})
-        async def mocked_gemini(messages, memories=(), past_excerpts=(), followup=None, display_name=None):
+        async def mocked_gemini(messages, memories=(), past_excerpts=(), followup=None, display_name=None, language_preference=None):
             facts = [memory.content for memory in memories]
             captured.append((messages[-1]["content"], facts))
             return next((fact for fact in facts if "cat's name" in fact), "I don't have your cat's name yet.")

@@ -935,7 +935,7 @@ class ChatRoutingEndpointTests(unittest.TestCase):
             )
 
         self.assertEqual([first.status_code, preference.status_code, followup.status_code], [200, 200, 200])
-        self.assertEqual(preference.json()["reply"], "Sure, I'll reply in English in this Quick Chat.")
+        self.assertEqual(preference.json()["reply"], "Sure, I'll reply in English in this chat.")
         self.assertEqual(gemini.await_count, 2)
         initial_messages = gemini.await_args_list[0].args[0]
         self.assertEqual(initial_messages, [{"role": "user", "content": "What should I drink during a study break?"}])

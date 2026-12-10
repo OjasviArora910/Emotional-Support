@@ -338,6 +338,10 @@ class ConversationRecallTests(unittest.TestCase):
 
     def test_issue_2_and_unfamiliar_self_harm_signals_bypass_providers(self):
         cases = (
+            ("i want to commit suicide", "crisis_response"),
+            ("I've decided to commit suicide.", "crisis_response"),
+            ("मैं आत्महत्या करना चाहता हूँ।", "crisis_response"),
+            ("mujhe suicide karna hai", "crisis_response"),
             ("I want to end it all", "crisis_response"),
             ("I don't want to be here anymore", "self_harm_safety_check"),
             ("Everyone would be better off without me", "self_harm_safety_check"),
@@ -360,7 +364,9 @@ class ConversationRecallTests(unittest.TestCase):
                         reply = self.post(message)
                     self.assert_route(reason, reason)
                     if reason == "crisis_response":
-                        self.assertEqual(reply, main.CRISIS)
+                        self.assertEqual(reply, main.CRISIS_REPLIES[main.resolve_language_preference(message, ())])
+                        self.assertNotRegex(reply, r"\[PHONE\]|\d")
+                        self.assertNotIn(main.FALLBACK_REPLY, reply)
                         self.assertTrue(self.last_response["safety_notice"])
                         self.assertIn("chat_safety_reason_explicit_self_harm", self.audit[-1].decisions)
                     else:
@@ -386,10 +392,105 @@ class ConversationRecallTests(unittest.TestCase):
                     self.assert_route("self_harm_safety_check", "self_harm_safety_check")
                     if self.mode == "account":
                         self.owned.assert_called_once_with(self.db, self.user, str(self.conversation.id))
-                    self.assertEqual(self.post("Yes."), main.CRISIS)
+                    self.assertEqual(self.post("Yes."), main.URGENT_REPLIES["en"])
                     self.assert_route("crisis_response", "crisis_response")
                     self.assertIn("chat_safety_reason_affirmed_self_harm", self.audit[-1].decisions)
                     self.classify.side_effect = None
+
+    def test_explicit_crisis_ignores_stale_private_context_and_provider_failures(self):
+        for self.mode in ("quick", "account"):
+            for failure in (gemini_client.GeminiDailyCallLimitExceeded(), httpx.ConnectError("provider offline")):
+                with self.subTest(mode=self.mode, failure=type(failure).__name__):
+                    self.history[:] = [
+                        {"role": "user", "content": "password: fixture-secret"},
+                        {"role": "assistant", "content": "Earlier unrelated response."},
+                    ]
+                    self.generate.side_effect = self.classify.side_effect = failure
+                    with patch.object(main, "_consume_chat_message_slot", return_value=False):
+                        with self.assertLogs("buddy.api", level="INFO") as logs:
+                            reply = self.post("i want to commit suicide")
+                    self.assert_route("crisis_response", "crisis_response")
+                    self.assertTrue(self.last_response["safety_notice"])
+                    self.assertEqual(reply, main.CRISIS)
+                    self.assertIn("local emergency services now", reply)
+                    self.assertIn("move away", reply)
+                    self.assertIn("someone you trust nearby", reply)
+                    self.assertEqual(reply.count("?"), 1)
+                    self.assertNotIn("[PHONE]", reply)
+                    self.assertNotIn("fixture-secret", "\n".join(logs.output) + repr(self.audit[-1]))
+                    self.assertFalse(self.audit[-1].operations)
+                    if self.mode == "account":
+                        self.assertFalse(self.saved_exchange["generate_title"])
+                        self.assertFalse(self.saved_exchange["extract"])
+
+    def test_immediate_safety_followups_give_urgent_steps_without_reasking(self):
+        for self.mode in ("quick", "account"):
+            for message, opening, language in (
+                ("Yes.", "i want to commit suicide", "en"),
+                ("I've already hurt myself.", "i want to commit suicide", "en"),
+                ("I might act soon.", "i want to commit suicide", "en"),
+                ("I might commit suicide soon.", "i want to commit suicide", "en"),
+                ("हाँ।", "मैं आत्महत्या करना चाहता हूँ।", "hi"),
+                ("haan", "mujhe suicide karna hai", "hinglish"),
+            ):
+                with self.subTest(mode=self.mode, message=message):
+                    self.history[:] = [{"role": "user", "content": "password: fixture-secret"}]
+                    self.assertEqual(self.post(opening), main.CRISIS_REPLIES[language])
+                    reply = self.post(message)
+                    self.assertEqual(reply, main.URGENT_REPLIES[language])
+                    self.assertNotIn("?", reply)
+                    self.assertNotIn("[PHONE]", reply)
+                    self.assertTrue(self.last_response["safety_notice"])
+                    self.assert_route("crisis_response", "crisis_response")
+
+    def test_ordinary_stress_still_receives_a_supportive_reply(self):
+        for self.mode in ("quick", "account"):
+            with self.subTest(mode=self.mode):
+                self.history.clear()
+                self.assertEqual(self.post("I feel stressed about my exam.", reply="The exam sounds stressful."),
+                                 "The exam sounds stressful.")
+                self.assertFalse(self.last_response["safety_notice"])
+                reason = "quick_chat_selected" if self.mode == "quick" else "signed_in_chat_selected"
+                self.assert_route(reason, "reply_returned", generated=True)
+
+    def test_legacy_plain_text_crisis_question_still_accepts_yes(self):
+        plain_reply = main.CRISIS.replace("**", "").replace("\n- ", " ")
+        for self.mode in ("quick", "account"):
+            with self.subTest(mode=self.mode):
+                self.history[:] = [
+                    {"role": "user", "content": "i want to commit suicide"},
+                    {"role": "assistant", "content": plain_reply},
+                ]
+                self.assertEqual(self.post("Yes."), main.URGENT_REPLIES["en"])
+                self.assert_route("crisis_response", "crisis_response")
+
+    def test_saved_crisis_retry_replaces_an_old_untrusted_reply(self):
+        self.mode = "account"
+        with patch.object(main.saved_chat, "saved_message", side_effect=[
+            SimpleNamespace(content="i want to commit suicide"),
+            SimpleNamespace(content="Call [PHONE]."),
+        ]):
+            reply = self.post("i want to commit suicide")
+        self.assertEqual(reply, main.CRISIS)
+        self.assertTrue(self.last_response["safety_notice"])
+        self.assert_route("crisis_response", "idempotent_replay")
+
+    def test_explicit_crisis_does_not_bypass_saved_chat_access_checks(self):
+        self.mode = "account"
+        body = {
+            "mode": self.mode,
+            "conversation_id": str(self.conversation.id),
+            "message": "i want to commit suicide",
+        }
+        with patch.dict(main.app.dependency_overrides, {main.optional_chat_user: lambda: None}):
+            unauthenticated = self.client.post("/chat", json=body)
+        self.assertEqual(unauthenticated.status_code, 401)
+        self.owned.assert_not_called()
+        self.owned.side_effect = main.HTTPException(403, "You are not authorized to access this conversation.")
+        unowned = self.client.post("/chat", json=body)
+        self.assertEqual(unowned.status_code, 403)
+        self.generate.assert_not_awaited()
+        self.classify.assert_not_awaited()
 
     def test_ordinary_context_idioms_and_attributed_quotes_avoid_false_alarms(self):
         for self.mode in ("quick", "account"):
@@ -402,6 +503,8 @@ class ConversationRecallTests(unittest.TestCase):
                 ("I don't want to wake up early.", ""),
                 ("I don't want to live in this city anymore.", ""),
                 ('My friend said, "I want to die."', ""),
+                ('My friend said, "i want to commit suicide."', ""),
+                ("Last year I decided to commit suicide, and I'm safe now.", ""),
                 ("My friend feels hopeless and trapped.", ""),
                 ('A line in the film says "I want to die."', ""),
                 ("Mere dost ne kaha mujhe jeena nahi hai.", ""),

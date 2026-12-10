@@ -1,0 +1,395 @@
+{
+  "uid": "buddy-local",
+  "title": "Buddy | Local Chat Observability",
+  "tags": [
+    "buddy",
+    "local"
+  ],
+  "schemaVersion": 41,
+  "version": 1,
+  "refresh": "5s",
+  "time": {
+    "from": "now-15m",
+    "to": "now"
+  },
+  "panels": [
+    {
+      "id": 1,
+      "type": "timeseries",
+      "title": "Chat traffic by mode",
+      "description": "",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "buddy-prometheus"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 0,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (mode) (rate(buddy_chat_requests_total{job=\"buddy-api\"}[$__rate_interval]))",
+          "legendFormat": "{{mode}}"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "type": "timeseries",
+      "title": "Buddy outcomes by mode and HTTP class (cumulative)",
+      "description": "Fixed refusals and generated replies are distinct even when both return HTTP 200.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "buddy-prometheus"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 0,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (mode, outcome, status_class) (buddy_chat_requests_total{job=\"buddy-api\"})",
+          "legendFormat": "{{mode}} / {{outcome}} / {{status_class}}"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "timeseries",
+      "title": "Chat HTTP response p50 and p95",
+      "description": "",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "buddy-prometheus"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 8,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.50, sum by (le, mode) (rate(buddy_chat_response_seconds_bucket{job=\"buddy-api\"}[$__rate_interval])))",
+          "legendFormat": "{{mode}} p50"
+        },
+        {
+          "refId": "B",
+          "expr": "histogram_quantile(0.95, sum by (le, mode) (rate(buddy_chat_response_seconds_bucket{job=\"buddy-api\"}[$__rate_interval])))",
+          "legendFormat": "{{mode}} p95"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "type": "timeseries",
+      "title": "Chat stage p95",
+      "description": "Only observed stages contribute. TTFT is unavailable because replies are returned as complete JSON.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "buddy-prometheus"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 8,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.95, sum by (le, mode, stage) (rate(buddy_chat_stage_seconds_bucket{job=\"buddy-api\"}[$__rate_interval])))",
+          "legendFormat": "{{mode}} / {{stage}}"
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "Redis pending exchanges",
+      "description": "The API reads the queue independently of the worker. A gap means the queue is unavailable or disabled.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "buddy-prometheus"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 16,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "buddy_redis_pending_exchanges{job=\"buddy-api\"}",
+          "legendFormat": "pending"
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "Oldest Redis pending exchange",
+      "description": "",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "buddy-prometheus"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 16,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "buddy_redis_oldest_pending_seconds{job=\"buddy-api\"}",
+          "legendFormat": "oldest"
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "Worker scrape and queue access",
+      "description": "A successful worker scrape can coexist with a stalled worker. Check queue age and commits.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "buddy-prometheus"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 24,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "up{job=\"buddy-worker\"}",
+          "legendFormat": "worker scrape up"
+        },
+        {
+          "refId": "B",
+          "expr": "buddy_redis_queue_up{job=\"buddy-api\"}",
+          "legendFormat": "API can read queue"
+        }
+      ]
+    },
+    {
+      "id": 8,
+      "type": "timeseries",
+      "title": "Worker PostgreSQL transactions (cumulative)",
+      "description": "",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "buddy-prometheus"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 24,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (result) (buddy_saved_chat_worker_commits_total{job=\"buddy-worker\"})",
+          "legendFormat": "{{result}}"
+        },
+        {
+          "refId": "B",
+          "expr": "buddy_saved_chat_worker_commit_failures_total{job=\"buddy-worker\"}",
+          "legendFormat": "transaction failures"
+        }
+      ]
+    },
+    {
+      "id": 9,
+      "type": "timeseries",
+      "title": "Live Saved Chat retrieval (cumulative)",
+      "description": "A hit means an attempted lookup returned a candidate. This measures retrieval availability.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "buddy-prometheus"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 32,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (source, result) (buddy_retrieval_total{job=\"buddy-api\"})",
+          "legendFormat": "{{source}} / {{result}}"
+        }
+      ]
+    },
+    {
+      "id": 10,
+      "type": "text",
+      "title": "Offline evaluation | fictional cases and editorial review",
+      "gridPos": {
+        "x": 12,
+        "y": 32,
+        "w": 12,
+        "h": 8
+      },
+      "options": {
+        "mode": "markdown",
+        "content": "**Historical evaluation (8 fictional multi-turn cases).** Editorial review of earlier Gemini samples found that the revised venting reply named the customer and the shift, and the repetition reply dropped a closing question. The Hinglish listening samples both missed the detail about marks.\n\n**Follow-up evaluation:** The provider connection failed. The repository contains drafted comparisons. See `docs/buddy-chat-quality-comparison.md`.\n\n**TTFT unavailable.** Buddy returns complete replies as JSON."
+      }
+    },
+    {
+      "id": 11,
+      "type": "timeseries",
+      "title": "Gemini tokens by purpose and kind (cumulative)",
+      "description": "Input, output, thinking, cached input and total are overlapping provider fields.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "buddy-prometheus"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 40,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (purpose, kind) (buddy_gemini_tokens_total)",
+          "legendFormat": "{{purpose}} / {{kind}}"
+        }
+      ]
+    },
+    {
+      "id": 12,
+      "type": "timeseries",
+      "title": "Gemini known estimated cost (cumulative)",
+      "description": "Uses only available estimates from the audit pricing table.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "buddy-prometheus"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 40,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "currencyUSD"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (purpose, coverage) (buddy_gemini_estimated_cost_usd_total)",
+          "legendFormat": "{{purpose}} / {{coverage}}"
+        }
+      ]
+    },
+    {
+      "id": 13,
+      "type": "timeseries",
+      "title": "Gemini calls with unknown cost (cumulative)",
+      "description": "",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "buddy-prometheus"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 48,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (purpose) (buddy_gemini_unknown_cost_calls_total)",
+          "legendFormat": "{{purpose}}"
+        }
+      ]
+    }
+  ]
+}

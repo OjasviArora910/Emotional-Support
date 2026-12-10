@@ -1,0 +1,11 @@
+global:
+  scrape_interval: 5s
+  scrape_timeout: 2s
+
+scrape_configs:
+  - job_name: buddy-api
+    static_configs:
+      - targets: ["host.docker.internal:8000"]
+  - job_name: buddy-worker
+    static_configs:
+      - targets: ["host.docker.internal:9109"]

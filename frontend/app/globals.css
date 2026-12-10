@@ -7,3 +7,45 @@
 .composer:focus-within{border-color:#8da994}
 .composer .mic:not(.active):hover{background:#eef3ed}
 .composer .send:not(:disabled):hover{background:#395b49}
+
+.messageArea,
+.composerArea {
+  font-family: 'DM Sans Variable', 'Noto Sans Devanagari Variable', system-ui, sans-serif;
+}
+
+.composer select {
+  font-family: inherit;
+}
+
+.buddyReply {
+  display: flex;
+  flex-direction: column;
+  gap: 0.65em;
+  line-height: 1.7;
+  white-space: normal;
+}
+
+.buddyReply :is(p, ul, ol, h1, h2, h3, h4, h5, h6) {
+  margin: 0;
+}
+
+.buddyReply p {
+  white-space: pre-wrap;
+}
+
+.buddyReply :is(ul, ol) {
+  padding-inline-start: 1.4em;
+}
+
+.buddyReply li + li {
+  margin-block-start: 0.28em;
+}
+
+.buddyReply :is(h1, h2, h3, h4, h5, h6) {
+  font-size: 1em;
+  line-height: 1.45;
+}
+
+.buddyReply :is(strong, h1, h2, h3, h4, h5, h6) {
+  font-weight: 750;
+}

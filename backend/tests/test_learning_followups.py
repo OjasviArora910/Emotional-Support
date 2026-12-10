@@ -113,7 +113,7 @@ def harness(engine):
             raise HTTPException(401, "Invalid or expired Firebase token")
         return h.claims_by_token[token]
 
-    async def model(messages, memories=(), past_excerpts=(), followup=None, display_name=None):
+    async def model(messages, memories=(), past_excerpts=(), followup=None, display_name=None, language_preference=None):
         h.model_calls.append({"messages": [m["content"] for m in messages], "memories": [m.content for m in memories],
                               "excerpts": [e["content"] for e in past_excerpts],
                               "followup": followup.follow_up_question if followup else None,

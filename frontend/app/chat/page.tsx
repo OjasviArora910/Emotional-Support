@@ -7,13 +7,14 @@ import { ArrowUp, Heart, Mic, Square, LogOut, Brain, ShieldCheck, Ellipsis } fro
 import { fetchApi, newRequestId } from '../../lib/api';
 import { createSpeechSession, type SpeechRecognitionLike } from '../../lib/speechRecognition';
 import { ProtectedRoute } from '../../components/auth/ProtectedRoute';
+import { BuddyReply } from '../../components/chat/BuddyReply';
 import { authClient } from '../../lib/auth';
 import { useAuth } from '../../components/auth/AuthProvider';
 import styles from './chat-controls.module.css';
 
 type Msg = { id?: string; role: 'user' | 'assistant'; content: string; created_at?: string };
 type Conversation = { id: string; title: string; updated_at: string };
-type QuickChatLanguage = 'en' | 'hi' | 'hinglish';
+type ReplyLanguageState = 'en' | 'hi' | 'hinglish' | 'not_en' | 'not_hi' | 'not_hinglish' | 'auto';
 type SpeechInputLanguage = 'en' | 'hi';
 type QuickChatTurn = { role: 'user' | 'assistant'; content: string };
 type Category = 'user_profile' | 'relationships' | 'life_events' | 'preferences' | 'open_threads';
@@ -109,27 +110,6 @@ function selectQuickChatRecallExcerpts(
     remainingChars -= excerpt.length;
   }
   return excerpts;
-}
-
-function detectQuickChatLanguagePreference(text: string): QuickChatLanguage | null {
-  const lower = text.toLowerCase();
-  if (
-    /\b(?:reply|respond|answer|speak|talk)(?:\s+to me)?\s+(?:in|using)\s+hinglish\b|\buse\s+hinglish\b|\bhinglish\s+mein\s+(?:reply|jawab|baat|bol)/i.test(text)
-    || /हिंग्लिश\s+में\s+(?:जवाब|बात|बोल)/.test(text)
-  ) return 'hinglish';
-  if (
-    /\b(?:reply|respond|answer|speak|talk)(?:\s+to me)?\s+(?:in|using)\s+hindi\b|\buse\s+hindi\b|\bhindi\s+mein\s+(?:reply|jawab|baat|bol)/i.test(text)
-    || /हिंदी\s+में\s+(?:जवाब|बात|बोल)/.test(text)
-  ) return 'hi';
-  if (
-    /\b(?:reply|respond|answer|speak|talk)(?:\s+to me)?\s+(?:in|using)\s+english\b|\buse\s+english\b|\benglish\s+mein\s+(?:reply|jawab|baat|bol)/i.test(text)
-    || /अंग्रेज़ी\s+में\s+(?:जवाब|बात|बोल)/.test(text)
-    || /अंग्रेजी\s+में\s+(?:जवाब|बात|बोल)/.test(text)
-  ) return 'en';
-  if (lower === 'english') return 'en';
-  if (lower === 'hindi') return 'hi';
-  if (lower === 'hinglish') return 'hinglish';
-  return null;
 }
 
 function boundQuickChatHistory(turns: QuickChatTurn[]): QuickChatTurn[] {
@@ -315,7 +295,8 @@ function ChatInner() {
   const quickArchivedTurnCount = useRef(0);
   const quickContextSummary = useRef('');
   const quickActiveTopic = useRef('');
-  const quickLanguagePreference = useRef<QuickChatLanguage | null>(null);
+  const quickReplyLanguage = useRef<ReplyLanguageState | null>(null);
+  const savedReplyLanguages = useRef(new Map<string, ReplyLanguageState>());
   const quickContextMode = useRef(mode);
   const quickContextGeneration = useRef(0);
   const pageTypedCharacter = useRef(false);
@@ -337,7 +318,7 @@ function ChatInner() {
     quickArchivedTurnCount.current = 0;
     quickContextSummary.current = '';
     quickActiveTopic.current = '';
-    quickLanguagePreference.current = null;
+    quickReplyLanguage.current = null;
   }
 
   function cancelSpeechRecording(keepFinal = false) {
@@ -406,6 +387,9 @@ function ChatInner() {
         }
         const history: Msg[] = await historyResponse.json();
         if (active && activeConversation.current === selectedId) {
+          const replyLanguage = historyResponse.headers.get('X-Buddy-Reply-Language-State') as ReplyLanguageState | null;
+          if (replyLanguage) savedReplyLanguages.current.set(selectedId, replyLanguage);
+          else savedReplyLanguages.current.delete(selectedId);
           setConversationId(selectedId);
           setLoadedConversationId(selectedId);
           setLoadedMode('account');
@@ -490,10 +474,6 @@ function ChatInner() {
       : [];
     const contextSummary = mode === 'quick' ? quickContextSummary.current : '';
     const activeTopic = mode === 'quick' ? quickActiveTopic.current : '';
-    if (mode === 'quick') {
-      const requestedLanguage = detectQuickChatLanguagePreference(text);
-      if (requestedLanguage) quickLanguagePreference.current = requestedLanguage;
-    }
     cancelSpeechRecording();
     updateDraft('');
     busyRef.current = true;
@@ -542,6 +522,9 @@ function ChatInner() {
           mode,
           message: text,
           request_id: requestId,
+          reply_language_state: mode === 'quick'
+            ? quickReplyLanguage.current
+            : targetConversationId ? savedReplyLanguages.current.get(targetConversationId) : undefined,
           ...(mode === 'account'
             ? { conversation_id: targetConversationId }
             : {
@@ -549,7 +532,6 @@ function ChatInner() {
                 quick_context_summary: contextSummary,
                 quick_active_topic: activeTopic,
                 quick_recall_excerpts: quickRecallExcerpts,
-                language_preference: quickLanguagePreference.current,
               }),
         }),
       }, 'chat.send');
@@ -558,6 +540,7 @@ function ChatInner() {
       if (mode === 'account') savedChatRetries.current.delete(targetConversationId);
       const updatedMessages = [...next, { role: 'assistant' as const, content: body.reply }];
       if (mode === 'quick' && contextGeneration === quickContextGeneration.current) {
+        if ('reply_language_state' in body) quickReplyLanguage.current = body.reply_language_state;
         const nextTranscript: QuickChatTurn[] = [
           ...quickHistory.current,
           { role: 'user', content: text },
@@ -580,6 +563,9 @@ function ChatInner() {
         }
       }
       if (mode !== 'account' || activeConversation.current === targetConversationId) setMessages(updatedMessages);
+      if (mode === 'account' && targetConversationId && body.reply_language_state) {
+        savedReplyLanguages.current.set(targetConversationId, body.reply_language_state);
+      }
       if (mode === 'account' && body.conversation) {
         const updatedConversation = body.conversation as Conversation;
         setConversations((current) => [updatedConversation, ...current.filter((item) => item.id !== updatedConversation.id)]);
@@ -909,7 +895,9 @@ function ChatInner() {
               </div>
             )}
             {visibleMessages.map((message, index) => (
-              <div key={index} className={'bubble ' + (message.role === 'user' ? 'mine' : 'theirs')}>{message.content}</div>
+              <div key={index} className={'bubble ' + (message.role === 'user' ? 'mine' : 'theirs')}>
+                {message.role === 'user' ? message.content : <BuddyReply text={message.content} />}
+              </div>
             ))}
             {mode === 'account' && requestedConversationId && error && ready && !conversationId && (
               <button type="button" className={styles.newConversation} onClick={() => void createConversation()}>
@@ -917,7 +905,11 @@ function ChatInner() {
               </button>
             )}
             {busy && <div className="bubble theirs typing">Buddy is thinking…</div>}
-            {safety && <div className="safety">If you&apos;re in immediate danger, contact local emergency services or a trusted person. In India: 112 · Tele-MANAS: 14416. Numbers must be verified before a public launch.</div>}
+            {safety && (
+              <div className="safety">
+                If you can’t call emergency services yourself, ask someone nearby to call for you.
+              </div>
+            )}
             {suggestions.map((suggestion, index) => (
               <section className="memorySuggestion" key={`${suggestion.content}-${index}`} aria-label="Memory suggestion">
                 <strong>{suggestion.replaces_memory_id ? 'Update an existing memory?' : 'Remember this?'}</strong>

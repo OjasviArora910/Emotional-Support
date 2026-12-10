@@ -19,10 +19,13 @@ from sqlalchemy.orm import Session
 
 from app import main
 from app.auth.firebase_auth import verified_firebase_claims
-from app.db.models import DeletionJob, DeletionTombstone, Message, SavedChatPurge, User
+from app.db.models import AuditRequest, DeletionJob, DeletionTombstone, Message, SavedChatPurge, User
 from app.db.session import make_engine
 from app.services import saved_chat_cache as cache, saved_chat_worker as worker
+from app.services import gemini_client
 from app.services.deletion import process_deletion_job, start_deletion, subject_hash
+from test_chat_telemetry import exported_spans, mock_provider, print_trace
+from test_chat_metrics import metric_samples, sample
 
 
 @unittest.skipUnless(os.getenv("BUDDY_SAVED_CHAT_TESTS") == "1", "requires disposable Redis and PostgreSQL")
@@ -49,6 +52,7 @@ class SavedChatRedisTests(unittest.TestCase):
         self.stack.enter_context(patch.dict(main.app.dependency_overrides, {
             verified_firebase_claims: lambda: self.claims,
         }))
+        self.real_gemini = main._gemini
         self.gemini = self.stack.enter_context(patch.object(
             main, "_gemini", new=AsyncMock(return_value="Let's take it one step at a time."),
         ))
@@ -102,6 +106,114 @@ class SavedChatRedisTests(unittest.TestCase):
 
     def work(self):
         return asyncio.run(worker.persist_one(self.redis, self.engine))
+
+    def test_urgent_followup_uses_pending_crisis_reply_before_postgres_commit(self):
+        with patch.object(main, "classify_ambiguous_request", new=AsyncMock(side_effect=AssertionError)) as classifier:
+            initial = self.sent("crisis-initial", "i want to commit suicide")
+            self.assertEqual(initial["reply"], main.CRISIS)
+            self.assertTrue(initial["safety_notice"])
+            self.assertEqual(self.committed(), [])
+
+            followup = self.sent("crisis-followup", "yes")
+            self.assertEqual(followup["reply"], main.URGENT_REPLIES["en"])
+            self.assertTrue(followup["safety_notice"])
+            self.assertNotIn("[PHONE]", followup["reply"])
+            self.assertTrue(self.work())
+            self.assertTrue(self.work())
+            self.assertEqual(len(self.committed()), 4)
+            self.assertEqual(self.history()[-1]["content"], followup["reply"])
+            classifier.assert_not_awaited()
+            self.gemini.assert_not_awaited()
+
+    def test_worker_trace_correlates_queued_exchange_and_postgres_commit(self):
+        provider_reply = {
+            "candidates": [{"content": {"parts": [{"text": "We can take one step at a time."}]}}],
+            "modelVersion": "gemini-2.5-flash-001",
+        }
+        self.gemini.side_effect = self.real_gemini
+        with (
+            exported_spans() as exporter,
+            mock_provider(responses=[provider_reply]),
+            patch.dict(os.environ, {"GEMINI_CHAT_API_KEY": "synthetic-credential"}),
+            patch.object(gemini_client._daily_call_limiter, "reserve"),
+        ):
+            response = self.send("trace-exchange-1")
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(self.committed(), [])
+            self.assertTrue(self.work())
+            self.assertEqual(len(self.committed()), 2)
+        spans = {span.name: span for span in exporter.get_finished_spans()}
+        root = spans["buddy.chat.request"]
+        worker_span = spans["buddy.saved_chat.worker"]
+        commit = spans["buddy.saved_chat.postgres_commit"]
+        self.assertEqual(worker_span.context.trace_id, root.context.trace_id)
+        self.assertEqual(worker_span.parent.span_id, root.context.span_id)
+        self.assertEqual(commit.parent.span_id, worker_span.context.span_id)
+        self.assertEqual(commit.attributes["buddy.outcome"], "committed")
+        for key in ("buddy.audit_id", "buddy.request_id"):
+            self.assertEqual(worker_span.attributes[key], root.attributes[key])
+        with Session(self.engine) as db:
+            audit = db.get(AuditRequest, uuid.UUID(root.attributes["buddy.audit_id"]))
+            self.assertIsNotNone(audit)
+            self.assertEqual(audit.request_id, response.headers["X-Request-ID"])
+        self.assertEqual(root.attributes["buddy.mode"], "account")
+        self.assertGreaterEqual(root.attributes["buddy.response_ms"], 0)
+        self.assertGreaterEqual(worker_span.attributes["buddy.queue_wait_ms"], 0)
+        self.assertGreater(worker_span.end_time - worker_span.start_time, 0)
+        self.assertIn("buddy.chat.retrieval", spans)
+        self.assertEqual(spans["buddy.chat.history_retrieval"].parent.span_id, root.context.span_id)
+        self.assertIn("buddy.gemini.generation", spans)
+        print_trace("Saved Chat with mocked Gemini", response, root)
+        print(f"Worker span_id={worker_span.context.span_id:016x} "
+              f"commit span_id={commit.context.span_id:016x} "
+              f"response_ms={root.attributes['buddy.response_ms']} "
+              f"queue_wait_ms={worker_span.attributes['buddy.queue_wait_ms']:.3f} "
+              f"worker_ms={(worker_span.end_time - worker_span.start_time) / 1_000_000:.3f}")
+
+    def test_metrics_retrieval_stall_and_commit_failure(self):
+        earlier_id = uuid.UUID(self.cid)
+        with Session(self.engine) as db:
+            db.add(Message(conversation_id=earlier_id, role="user",
+                           content="I was anxious about my exam after missing a practice session."))
+            db.commit()
+        self.create(title="Practice plan")
+        consent = self.client.put("/memory-settings", headers=self.headers, json={"automatic_enabled": True})
+        self.assertEqual(consent.status_code, 200)
+        with (
+            patch.dict(os.environ, {"BUDDY_METRICS_ENABLED": "true"}),
+            patch.object(main, "process_one_pending_extraction", new=AsyncMock(return_value=([], set(), {}))),
+        ):
+            before = metric_samples(self.client.get("/metrics"))
+            self.sent("metrics-stall-1")
+            early = metric_samples(self.client.get("/metrics"))
+            time.sleep(.05)
+            paused = metric_samples(self.client.get("/metrics"))
+            self.assertEqual(sample(early, "buddy_redis_pending_exchanges"), 1)
+            self.assertEqual(sample(paused, "buddy_redis_pending_exchanges"), 1)
+            self.assertGreater(sample(paused, "buddy_redis_oldest_pending_seconds"),
+                               sample(early, "buddy_redis_oldest_pending_seconds"))
+            self.assertEqual(self.committed(), [])
+            with patch.object(cache, "persist_exchange", side_effect=OperationalError(None, None, Exception())):
+                with self.assertRaises(OperationalError):
+                    self.work()
+            failed = metric_samples(self.client.get("/metrics"))
+            self.assertTrue(self.work())
+            final = metric_samples(self.client.get("/metrics"))
+        self.assertEqual(sample(failed, "buddy_redis_pending_exchanges"), 1)
+        self.assertEqual(sample(final, "buddy_redis_pending_exchanges"), 0)
+        self.assertEqual(sample(final, "buddy_redis_oldest_pending_seconds"), 0)
+        self.assertEqual(len(self.committed()), 2)
+        for name, labels in (
+            ("buddy_retrieval_total", {"source": "saved_memory", "result": "miss"}),
+            ("buddy_retrieval_total", {"source": "past_chat", "result": "hit"}),
+            ("buddy_saved_chat_worker_commit_failures_total", {}),
+            ("buddy_saved_chat_worker_commits_total", {"result": "committed"}),
+        ):
+            self.assertEqual(sample(final, name, **labels) - sample(before, name, **labels), 1)
+        print(f"Saved Chat metrics: saved_memory=miss past_chat=hit pending=1 "
+              f"age_seconds={sample(early, 'buddy_redis_oldest_pending_seconds'):.3f}"
+              f"->{sample(paused, 'buddy_redis_oldest_pending_seconds'):.3f} "
+              "commit_failure=1 pending_after_retry=0")
 
     def test_warm_cache_and_miss_rebuild_from_postgres_and_pending(self):
         self.sent()
