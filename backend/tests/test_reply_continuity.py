@@ -9,7 +9,7 @@ import uuid
 from fastapi.testclient import TestClient
 
 from app import main
-from app.services.chat_router import ChatIntent, ChatOutcome, route_chat
+from app.services.chat_router import ChatIntent, ChatOutcome, ClassifierResult, route_chat
 from test_chat_routing import FakeDb
 
 
@@ -91,8 +91,13 @@ class ReplyContinuityTests(unittest.TestCase):
         for name, message in (
             ("Venting", "I had a really rough day."),
             ("Venting", "I just need to vent about my shift."),
+            ("Venting", "Can I vent for a minute?"),
+            ("Venting", "Today was really rough."),
             ("Banter", "Haha, that is so funny."),
+            ("Banter", "Haha, that was funny."),
+            ("Hinglish", "Bas meri baat sun na."),
             ("Repetition", "Please stop repeating the same question."),
+            ("Repetition", "You keep asking the same question."),
         ):
             with self.subTest(message=message):
                 history = CASES[name]["history"]
@@ -107,6 +112,42 @@ class ReplyContinuityTests(unittest.TestCase):
                     *history, {"role": "user", "content": message},
                 ])
         self.classifier.assert_not_awaited()
+
+    def test_classified_feedback_uses_owned_history_and_checks_for_repetition(self):
+        self.classifier.return_value = ClassifierResult(intent="reply_feedback", confidence=0.95)
+        case = CASES["Repetition"]
+        self.generate.return_value = case["history"][-1]["content"]
+        user = SimpleNamespace(id=uuid.uuid4(), display_name=None)
+        now = main.datetime.now(main.timezone.utc)
+        conversation = SimpleNamespace(
+            id=uuid.uuid4(), user_id=user.id, title="Work", created_at=now, updated_at=now,
+        )
+        self.db.scalars = Mock(return_value=[
+            SimpleNamespace(id=uuid.uuid4(), created_at=now, **turn)
+            for turn in reversed(case["history"])
+        ])
+        main.app.dependency_overrides[main.optional_chat_user] = lambda: user
+        message = "We keep going in circles here."
+        with (
+            patch.object(main, "lock_active_user"),
+            patch.object(main, "_owned", return_value=conversation) as owned,
+            patch.object(main, "retrieve", new_callable=AsyncMock) as retrieve,
+            patch.object(main.saved_chat, "saved_message", return_value=None),
+            patch.dict(os.environ, {"SAVED_CHAT_REDIS_ENABLED": "false"}),
+        ):
+            response = self.client.post("/chat", json={
+                "mode": "account", "conversation_id": str(conversation.id), "message": message,
+            })
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["reply"], main.repetition_feedback_reply(message))
+        owned.assert_called_once_with(self.db, user, str(conversation.id))
+        self.classifier.assert_awaited_once_with(
+            message, recent_turns=(), context_summary="", active_topic="",
+        )
+        self.assertEqual(self.generate.await_args.args[0], [
+            *case["history"], {"role": "user", "content": message},
+        ])
+        retrieve.assert_not_awaited()
 
     def test_saved_repetition_feedback_does_not_request_cross_chat_memory(self):
         decision = route_chat(

@@ -1,5 +1,24 @@
 # Buddy chat quality comparison
 
+## Follow-up review
+
+The current routing tests replay short fictional exchanges through `POST /chat`. Quick Chat sends the sanitized session turns and latest message to generation for clear requests such as “Haha, that was funny.”, “Bas meri baat sun na.”, and “You keep asking the same question.” Previously these variants depended on the classifier and could receive “Could you say that another way?” or its Hinglish equivalent on classifier failure. Saved Chat uses only the owned conversation for classified reply feedback. The test simulates a repeated model reply and checks that the duplicate is replaced with a brief acknowledgment. The classifier does not receive the Saved Chat transcript.
+
+The live prompt comparison for this follow-up stopped on a provider connection error. The live comparisons below are historical. The following are **human-review examples drafted by Codex** against the same fictional cases, with no independent human review or automated tone evaluator. They illustrate target behavior and do not establish how the revised model responds.
+
+| Case | Candidate reply | Editorial assessment |
+| --- | --- | --- |
+| Venting | “Go ahead. Being snapped at when your shift was already running late is a lot to sit with.” | Names what happened in two sentences and leaves space without advice or promises. |
+| Overwhelmed | “Seeing everything still unpacked with Saturday coming up can make it hard to know where to start. You don't have to solve all of it today.” | Specific to the move and stays with the feeling for two sentences. It makes no claim about the outcome. |
+| Reassurance | “Waiting after you reached out to clear the air can feel uneasy. The silence alone doesn't tell you how your friend took the message.” | Acknowledges the uncertainty without predicting a reply. Two sentences fit the request. |
+| Plan | “Start the rice and lentils when your hour begins. While they cook, set out your lunch containers. Portion what’s ready before the hour is up, and leave a few minutes to clean up.” | Uses the ingredients and time limit in three steps without assuming a cooking time. |
+| Short follow-up | “Doosre box mein woh samaan rakh lo jo Saturday raat ko nahi chahiye. Dono boxes pe alag labels laga do, taaki raat wala box aasani se mil jaaye.” | Continues the two-box plan in Roman-script Hindi, adds one practical detail, and avoids a guarantee. |
+| Repetition | “I asked you to explain something you'd already told me. It was the silence after you froze that embarrassed you.” | Identifies the repeated question and addresses the actual detail in two sentences without promising a fix. |
+| Hinglish listening | “Ghar pahunchte hi marks ki baat shuru ho gayi. Haan, bolo.” | Stays with the marks conversation, matches the script, and leaves room without solving or redirecting. |
+| Banter | “Your cat really committed to the bit.” | Keeps the shirt joke going in one line without introducing a new question. |
+
+## Earlier comparison
+
 ## Route trace
 
 Quick Chat sanitizes the message and supplied session history before routing. “I had a really rough day” and “Haha, that is so funny” reached the ambiguous classifier in the starting checkout. A low-confidence result or classifier failure returned “Could you say that another way?” These phrases now reach reply generation with the latest message and session context. “Please stop repeating the same question” now reaches generation when the current exchange has a useful detail. Quick Chat still gives a brief acknowledgment when it has no useful context for repetition feedback.
