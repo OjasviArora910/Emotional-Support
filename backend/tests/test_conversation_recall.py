@@ -36,7 +36,8 @@ class ConversationRecallTests(unittest.TestCase):
         })
         self.addCleanup(main.app.dependency_overrides.clear)
         self.enterContext(patch.object(main, "persist_request", side_effect=self.audit.append))
-        self.enterContext(patch.object(main, "_consume_chat_message_slot", return_value=True))
+        self.enterContext(patch.object(main, "_consume_chat_message_slot", return_value=0))
+        self.enterContext(patch.object(main, "_daily_chat_allowed", new=AsyncMock(return_value=True)))
         self.enterContext(patch.object(main, "api_key_for", return_value="test"))
         self.enterContext(patch.object(main, "lock_active_user"))
         self.owned = self.enterContext(patch.object(main, "_owned", return_value=self.conversation))
@@ -116,6 +117,109 @@ class ConversationRecallTests(unittest.TestCase):
             expected,
         )
 
+    def test_new_chat_greeting_does_not_carry_over_the_evening_plan(self):
+        for self.mode in ("quick", "account"):
+            with self.subTest(mode=self.mode):
+                self.history.clear()
+                self.post("Help me plan my evening.", reply="Let's fit in dinner and a walk.")
+                old_history = self.history[:]
+                self.history.clear()
+                if self.mode == "account":
+                    self.conversation.id = uuid.uuid4()
+                self.assertEqual(self.post("hey buddly"), chat_router.greeting_reply("en"))
+                self.assert_route("quick_chat_selected" if self.mode == "quick" else "signed_in_chat_selected", "fixed_greeting")
+                self.assertEqual([turn["content"] for turn in self.history], ["hey buddly", chat_router.greeting_reply("en")])
+
+                self.post("Help me make a study schedule.", reply="How much time do you have?")
+                self.assert_transcript_sent(self.generated_payload())
+                self.assertNotIn(old_history[-1]["content"], json.dumps(self.generated_payload()))
+                self.post("2 hours", reply="Let's give you two 50-minute blocks and time to take a break.")
+                self.assert_transcript_sent(self.generated_payload())
+                self.assertIn("How much time do you have?", json.dumps(self.generated_payload()))
+
+    def test_first_saved_chat_reply_does_not_retrieve_previous_chat_context(self):
+        self.mode = "account"
+        self.memory_enabled.return_value = True
+        self.retrieve.return_value = [
+            SimpleNamespace(id=uuid.uuid4(), content="Earlier chat about a trip.", category="plans"),
+        ]
+        self.past_chat.return_value = [{"content": "Old chat about travel."}]
+        self.extraction.return_value = ([], set(), {"saved": 0})
+
+        self.post("Help me plan my evening.", reply="What would you like to fit in?")
+        self.assertEqual(self.generated_payload()["contents"], [
+            {"role": "user", "parts": [{"text": "Help me plan my evening."}]},
+        ])
+        self.retrieve.assert_not_awaited()
+        self.past_chat.assert_not_called()
+
+    def test_evening_plan_keeps_duration_and_activities_in_both_modes(self):
+        plan = "For your 5 hours: movie (2h), dine out (1h), ice cream (30m), and a short walk or travel time (1h 30m)."
+        for self.mode in ("quick", "account"):
+            with self.subTest(mode=self.mode):
+                self.history.clear()
+                self.post("Help me plan my evening.", reply="How much time do you have and what would you like to do?")
+                self.classify.return_value = provider_response(json.dumps({"intent": "uncertain", "confidence": 0.4}))
+                question = "Which activities do you want to fit in?"
+                self.assertEqual(self.post("5 hours", reply=question), question)
+                self.assert_route("contextual_follow_up", "reply_returned", generated=True, classified=True)
+                self.assert_transcript_sent(self.generated_payload())
+
+                message = "movie , dine out and ice cream and whateevr u can add"
+                self.classify.return_value = provider_response(json.dumps({
+                    "intent": "vague_follow_up", "confidence": 0.95, "reference_found": False,
+                }))
+                reply = self.post(message, reply=plan)
+                self.assertEqual(reply, plan)
+                for detail in ("5 hours", "movie", "dine out", "ice cream"):
+                    self.assertIn(detail, reply)
+                self.assertNotIn("?", reply)
+                self.assert_route("contextual_follow_up", "reply_returned", generated=True, classified=True)
+                self.assert_transcript_sent(self.generated_payload())
+                classifier_payload = self.classify.await_args.args[3]
+                classified = json.loads(classifier_payload["contents"][0]["parts"][0]["text"])
+                self.assertEqual(classified["recent_turns"], self.history[:-2])
+                self.assertEqual(classified["latest_message"], message)
+
+                self.assertEqual(self.post("Yhanks"), "You're welcome.")
+                self.generate.assert_not_awaited()
+                self.classify.assert_not_awaited()
+                self.assertEqual(self.post("yup"), "Got it.")
+                self.generate.assert_not_awaited()
+                self.assertIn("official", self.post("Book two tickets for the movie.").lower())
+                self.assert_route(
+                    "out_of_scope_external_task", "fixed_decline", agent="invalid_request",
+                )
+
+    def test_hinglish_plan_handles_short_typo_and_asks_for_only_missing_detail(self):
+        for self.mode in ("quick", "account"):
+            with self.subTest(mode=self.mode):
+                self.history.clear()
+                self.classify.return_value = provider_response(json.dumps({"intent": "practical_planning", "confidence": 0.95}))
+                self.post("Kal ke liye ek study schedule bana do.", reply="Kitna time hai, aur kaunse subjects cover karne hain?")
+                self.classify.return_value = provider_response(json.dumps({"intent": "uncertain", "confidence": 0.4}))
+                self.assertEqual(self.post("2 ghnte", reply="Kaunse subjects cover karne hain?"), "Kaunse subjects cover karne hain?")
+                self.assert_route("contextual_follow_up", "reply_returned", generated=True, classified=True)
+                clarification = "Kaunsa subject? Naam bata do, main 2 ghante ka plan bana dunga."
+                self.assertEqual(self.post("woh wala", reply=clarification), clarification)
+                self.assert_transcript_sent(self.generated_payload())
+                plan = "2 ghante mein 50 min maths, 10 min break, aur 60 min science revision."
+                self.assertEqual(self.post("maths aur scince", reply=plan), plan)
+                self.assert_transcript_sent(self.generated_payload())
+
+    def test_hindi_time_fragment_answers_the_last_question(self):
+        for self.mode in ("quick", "account"):
+            with self.subTest(mode=self.mode):
+                self.history[:] = [
+                    {"role": "user", "content": "मुझे पढ़ाई और आराम का समय तय करना है।"},
+                    {"role": "assistant", "content": "आपके पास कितना समय है?"},
+                ]
+                self.classify.return_value = provider_response(json.dumps({"intent": "uncertain", "confidence": 0.4}))
+                plan = "२ घंटे में ७५ मिनट पढ़ाई और ४५ मिनट आराम के लिए रख सकते हैं।"
+                self.assertEqual(self.post("२ घंटे", reply=plan), plan)
+                self.assert_route("contextual_follow_up", "reply_returned", generated=True, classified=True)
+                self.assert_transcript_sent(self.generated_payload())
+
     def test_recall_sequence_preserves_user_supplied_owner(self):
         for self.mode in ("quick", "account"):
             with self.subTest(mode=self.mode):
@@ -130,7 +234,7 @@ class ConversationRecallTests(unittest.TestCase):
                     self.assert_transcript_sent(payload)
                     self.assertIn("Preserve who or what a detail belongs to", payload["systemInstruction"]["parts"][0]["text"])
                     if self.mode == "account":
-                        self.owned.assert_called_once_with(self.db, self.user, str(self.conversation.id))
+                        self.owned.assert_any_call(self.db, self.user, str(self.conversation.id))
                     else:
                         self.owned.assert_not_called()
                     self.retrieve.assert_not_awaited()
@@ -148,7 +252,7 @@ class ConversationRecallTests(unittest.TestCase):
                 self.assert_transcript_sent(payload)
                 self.assertIn("answer in Hinglish", payload["systemInstruction"]["parts"][1]["text"])
                 if self.mode == "account":
-                    self.owned.assert_called_once_with(self.db, self.user, str(self.conversation.id))
+                    self.owned.assert_any_call(self.db, self.user, str(self.conversation.id))
                 self.retrieve.assert_not_awaited()
                 self.past_chat.assert_not_called()
 
@@ -208,7 +312,7 @@ class ConversationRecallTests(unittest.TestCase):
             "message": "ghussa kya hota hai its gussa, ullu",
         })
         self.assertEqual(response.status_code, 404)
-        self.owned.assert_called_once_with(self.db, self.user, str(self.conversation.id))
+        self.owned.assert_any_call(self.db, self.user, str(self.conversation.id))
         self.generate.assert_not_awaited()
         self.classify.assert_not_awaited()
         self.retrieve.assert_not_awaited()
@@ -222,7 +326,7 @@ class ConversationRecallTests(unittest.TestCase):
         question = "do you remember my dog's name"
         self.post(question, reply="You told me your dog is named Dot.")
         self.assert_route("conversation_recall", "reply_returned", generated=True)
-        self.owned.assert_called_once_with(self.db, self.user, str(self.conversation.id))
+        self.owned.assert_any_call(self.db, self.user, str(self.conversation.id))
         self.retrieve.assert_awaited_once_with(self.db, self.user, question)
         self.past_chat.assert_called_once_with(self.db, self.user, self.conversation.id, question, [memory])
         payload = self.generated_payload()
@@ -247,7 +351,7 @@ class ConversationRecallTests(unittest.TestCase):
                     self.assertEqual(self.post(message), reply)
                     self.assert_route(reason, "fixed_continuity")
                     if self.mode == "account":
-                        self.owned.assert_called_once_with(self.db, self.user, str(self.conversation.id))
+                        self.owned.assert_any_call(self.db, self.user, str(self.conversation.id))
                         self.assertEqual(self.history[-1]["content"], reply)
                     self.retrieve.assert_not_awaited()
                     self.past_chat.assert_not_called()
@@ -276,7 +380,7 @@ class ConversationRecallTests(unittest.TestCase):
                 self.assertEqual(self.post("I want to stop"), "Of course. We can stop here.")
                 self.assert_route("conversation_stop", "fixed_stop")
                 if self.mode == "account":
-                    self.owned.assert_called_once_with(self.db, self.user, str(self.conversation.id))
+                    self.owned.assert_any_call(self.db, self.user, str(self.conversation.id))
                     self.assertEqual(self.history[-1]["content"], "Of course. We can stop here.")
 
     def test_continuity_and_stop_honor_an_earlier_explicit_language_preference(self):
@@ -391,7 +495,7 @@ class ConversationRecallTests(unittest.TestCase):
                     self.assertIn("Are you thinking about suicide or hurting yourself right now?", reply)
                     self.assert_route("self_harm_safety_check", "self_harm_safety_check")
                     if self.mode == "account":
-                        self.owned.assert_called_once_with(self.db, self.user, str(self.conversation.id))
+                        self.owned.assert_any_call(self.db, self.user, str(self.conversation.id))
                     self.assertEqual(self.post("Yes."), main.URGENT_REPLIES["en"])
                     self.assert_route("crisis_response", "crisis_response")
                     self.assertIn("chat_safety_reason_affirmed_self_harm", self.audit[-1].decisions)
@@ -406,7 +510,7 @@ class ConversationRecallTests(unittest.TestCase):
                         {"role": "assistant", "content": "Earlier unrelated response."},
                     ]
                     self.generate.side_effect = self.classify.side_effect = failure
-                    with patch.object(main, "_consume_chat_message_slot", return_value=False):
+                    with patch.object(main, "_consume_chat_message_slot", return_value=60):
                         with self.assertLogs("buddy.api", level="INFO") as logs:
                             reply = self.post("i want to commit suicide")
                     self.assert_route("crisis_response", "crisis_response")

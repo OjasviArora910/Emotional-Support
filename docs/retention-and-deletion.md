@@ -20,7 +20,7 @@ This is the application policy implemented in this repository. It does not confi
 
 ### Expiry cleanup
 
-After applying migration `0007_privacy_audit_deletion`, configure a scheduler (Windows Task Scheduler, systemd timer, or the deployment scheduler) to run this command regularly from `backend`:
+After applying migration `0007_privacy_audit_deletion`, the API runs this cleanup itself every hour (`CLEANUP_INTERVAL_SECONDS`; 0 disables, which is the default when `BUDDY_ENV=local`). If you disable it, configure a scheduler (Windows Task Scheduler, systemd timer, or the deployment scheduler) to run this command regularly from `backend`:
 
 ```powershell
 .venv\Scripts\python.exe -m app.services.retention

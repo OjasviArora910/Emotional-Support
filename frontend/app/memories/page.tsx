@@ -5,6 +5,7 @@ import { useRouter } from 'next/navigation';
 import { fetchApi } from '../../lib/api';
 import { authClient } from '../../lib/auth';
 import { ProtectedRoute } from '../../components/auth/ProtectedRoute';
+import { LanguageToggle, useT } from '../../lib/i18n';
 
 type Category = 'user_profile' | 'relationships' | 'life_events' | 'preferences' | 'open_threads';
 type Memory = {
@@ -30,6 +31,7 @@ const categories: { value: Category; label: string }[] = [
 
 function MemoriesContent() {
   const router = useRouter();
+  const t = useT();
   const [memories, setMemories] = useState<Memory[]>([]);
   const [editing, setEditing] = useState<string | null>(null);
   const [editDraft, setEditDraft] = useState('');
@@ -152,7 +154,7 @@ function MemoriesContent() {
   }
 
   async function remove(memory: Memory) {
-    if (!window.confirm('Delete this saved fact from Buddy’s memory? Your conversation messages will remain.')) return;
+    if (!window.confirm(t('Delete this saved fact from Buddy’s memory? Your conversation messages will remain.'))) return;
     setError('');
     try {
       await request(`/memories/${memory.id}`, { method: 'DELETE' });
@@ -164,7 +166,7 @@ function MemoriesContent() {
   }
 
   async function removeAll() {
-    if (!memories.length || !window.confirm('Permanently delete all saved facts? Conversation messages will remain.')) return;
+    if (!memories.length || !window.confirm(t('Permanently delete all saved facts? Conversation messages will remain.'))) return;
     setError('');
     try {
       await request('/memories', { method: 'DELETE' });
@@ -178,13 +180,13 @@ function MemoriesContent() {
   return (
     <main className="centerPage">
       <div className="memoryCard">
-        <Link className="back" href="/chat?mode=account">← Back to chat</Link>
-        <h1>What Buddy remembers</h1>
-        <p>Review details Buddy learned from your chats, correct anything, or remove it.</p>
+        <Link className="back" href="/chat?mode=account">{t('← Back to chat')}</Link> <LanguageToggle />
+        <h1>{t('What Buddy remembers')}</h1>
+        <p>{t('Review details Buddy learned from your chats, correct anything, or remove it.')}</p>
         <button type="button" className="deleteMemory" disabled={!memories.length || busy} onClick={() => void removeAll()}>
-          Delete all saved facts
+          {t('Delete all saved facts')}
         </button>
-        <div className="info">When enabled, Buddy can learn useful details from your account chats and use relevant saved facts or older chat excerpts in a new reply. Turning it off stops saving and both kinds of recall. Sensitive details are excluded. Deleting a saved fact also blocks recall from its source chat.</div>
+        <div className="info">{t('When enabled, Buddy can learn useful details from your account chats and use relevant saved facts or older chat excerpts in a new reply. Turning it off stops saving and both kinds of recall. Sensitive details are excluded. Deleting a saved fact also blocks recall from its source chat.')}</div>
         <label className="memoryToggle">
           <input
             type="checkbox"
@@ -192,48 +194,48 @@ function MemoriesContent() {
             disabled={settingsBusy}
             onChange={(event) => void toggleAutomaticMemory(event.target.checked)}
           />
-          Enable learning, saved-memory recall, and relevant past-chat context
+          {t('Enable learning, saved-memory recall, and relevant past-chat context')}
         </label>
-        {error && <p className="error" role="alert">{error}</p>}
-        {notice && <p className="success" role="status">{notice}</p>}
+        {error && <p className="error" role="alert">{t(error)}</p>}
+        {notice && <p className="success" role="status">{t(notice)}</p>}
         <div className="memoryList">
-          {memories.length === 0 ? <p>No memories saved yet.</p> : memories.map((memory) => (
+          {memories.length === 0 ? <p>{t('No memories saved yet.')}</p> : memories.map((memory) => (
             <article className="memoryItem memoryItemCard" key={memory.id}>
               {editing === memory.id ? (
                 <div className="memoryEdit">
-                  <textarea value={editDraft} maxLength={500} onChange={(event) => setEditDraft(event.target.value)} aria-label="Correct memory" />
-                  <select value={editCategory} onChange={(event) => setEditCategory(event.target.value as Category)} aria-label="Correction category">
-                    {categories.map((item) => <option value={item.value} key={item.value}>{item.label}</option>)}
+                  <textarea value={editDraft} maxLength={500} onChange={(event) => setEditDraft(event.target.value)} aria-label={t('Correct memory')} />
+                  <select value={editCategory} onChange={(event) => setEditCategory(event.target.value as Category)} aria-label={t('Correction category')}>
+                    {categories.map((item) => <option value={item.value} key={item.value}>{t(item.label)}</option>)}
                   </select>
                   <label className="consentLabel">
                     <input type="checkbox" checked={editSensitive} onChange={(event) => setEditSensitive(event.target.checked)} />
-                    Sensitive; I explicitly consent to saving this
+                    {t('Sensitive; I explicitly consent to saving this')}
                   </label>
                   <div className="memoryActions">
-                    <button type="button" onClick={() => void saveEdit(memory)} disabled={busy}>Save correction</button>
-                    <button type="button" onClick={() => setEditing(null)}>Cancel</button>
+                    <button type="button" onClick={() => void saveEdit(memory)} disabled={busy}>{t('Save correction')}</button>
+                    <button type="button" onClick={() => setEditing(null)}>{t('Cancel')}</button>
                   </div>
                 </div>
               ) : (
                 <>
                   <div className="memoryContent">
                     <span>{memory.content}</span>
-                    <small>{memory.source === 'learned_from_chat' ? 'Learned from chat' : 'Added by you'} · {categories.find((item) => item.value === memory.category)?.label}{memory.sensitive ? ' · Sensitive' : ''} · {memory.status === 'resolved' ? 'Resolved' : 'Active'}</small>
-                    <small>Why saved: {memory.source_reason}</small>
-                    {memory.last_checkin_at && <small>Last check-in: {new Date(memory.last_checkin_at).toLocaleDateString()}</small>}
+                    <small>{memory.source === 'learned_from_chat' ? t('Learned from chat') : t('Added by you')} · {t(categories.find((item) => item.value === memory.category)?.label || '')}{memory.sensitive ? ` · ${t('Sensitive')}` : ''} · {memory.status === 'resolved' ? t('Resolved') : t('Active')}</small>
+                    <small>{t('Why saved:')} {t(memory.source_reason)}</small>
+                    {memory.last_checkin_at && <small>{t('Last check-in:')} {new Date(memory.last_checkin_at).toLocaleDateString()}</small>}
                   </div>
                   <label className="retentionLabel">
-                    Keep
-                    <select value={memory.retention_days === null ? 'never' : String(memory.retention_days)} onChange={(event) => void changeRetention(memory, event.target.value)} aria-label={`Retention for ${memory.content}`}>
-                      <option value="30">30 days</option>
-                      <option value="90">90 days</option>
-                      <option value="365">1 year</option>
-                      <option value="never">Until I delete it</option>
+                    {t('Keep')}
+                    <select value={memory.retention_days === null ? 'never' : String(memory.retention_days)} onChange={(event) => void changeRetention(memory, event.target.value)} aria-label={t('Retention for {title}', { title: memory.content })}>
+                      <option value="30">{t('30 days')}</option>
+                      <option value="90">{t('90 days')}</option>
+                      <option value="365">{t('1 year')}</option>
+                      <option value="never">{t('Until I delete it')}</option>
                     </select>
                   </label>
                   <div className="memoryActions">
-                    <button type="button" onClick={() => startEdit(memory)}>Correct</button>
-                    <button type="button" className="deleteMemory" onClick={() => void remove(memory)}>Delete</button>
+                    <button type="button" onClick={() => startEdit(memory)}>{t('Correct')}</button>
+                    <button type="button" className="deleteMemory" onClick={() => void remove(memory)}>{t('Delete')}</button>
                   </div>
                 </>
               )}

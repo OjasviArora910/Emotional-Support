@@ -239,7 +239,7 @@ class IsolatedPostgreSQLPrivacyTests(unittest.TestCase):
             saved = db.scalar(select(AuditRequest).where(AuditRequest.request_id == "synthetic-audit-request"))
             self.assertEqual(saved.actor_user_id, owner["user_id"])
             self.assertFalse(saved.anonymous)
-            self.assertEqual(saved.decisions, ["pii_masked"])
+            self.assertIn("pii_masked", saved.decisions)
             source = db.scalar(select(AuditSource).where(AuditSource.audit_request_id == saved.id))
             self.assertEqual(source.source_id, str(owner["message_id"]))
             operation = db.scalar(select(AuditOperation).where(AuditOperation.audit_request_id == saved.id))

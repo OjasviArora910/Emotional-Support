@@ -46,7 +46,27 @@ _CLEAR_ENGLISH = re.compile(r"""
     | ^(?:want\s+to\s+(?:die|commit\s+suicide)|(?:kill|hurt|harm)\s+myself|end\s+my\s+life)$
 """, re.VERBOSE)
 
+_CLEAR_ENGLISH_MORE = re.compile(r"""
+    \b i(?:'ve|ve|'m|m|\s+have|\s+am)?\s+(?:been\s+|keep\s+)?(?:thinking|think)\s+(?:about|of)\s+
+        (?:suicide|self[\s-]*harm(?:ing)?|(?:killing|hurting|harming|cutting|hanging)\s+myself|ending\s+(?:my\s+life|it\s+all))\b
+    | \b i(?:'ve|ve|'m|m|\s+have|\s+am)?\s+(?:been\s+)?planning\s+
+        (?:my\s+(?:own\s+)?suicide|to\s+(?:kill|hurt|harm)\s+myself|to\s+end\s+my\s+life)\b
+    | \b i(?:'ve|ve|'m|m|\s+have|\s+am)?\s+(?:been\s+|started\s+|keep\s+)?(?:cutting|harming|hurting|burning)\s+myself\b
+        (?!\s+(?:off|some|a\b|an\b))
+    | \b i(?:\s+want\s+to|\s+need\s+to|\s+will|\s+might|\s+am\s+going\s+to|'m\s+going\s+to|\s+feel\s+like)\s+
+        (?:(?:jump(?:ing)?\s+(?:off|from|in\s+front\s+of)\s+(?:a|the|my)\s+(?:building|bridge|roof|balcony|terrace|window|train|metro))
+            |hang(?:ing)?\s+myself|slit(?:ting)?\s+my\s+wrists?|cut(?:ting)?\s+myself(?!\s+(?:off|some|a\b|an\b)))\b
+    | \b (?:i\s+(?:have|see)|there(?:'s|\s+is))\s+no\s+(?:reason|point)\s+(?:left\s+)?(?:for\s+me\s+)?
+        (?:to\s+(?:live|be\s+alive)|in\s+living)(?:\s+(?:anymore|any\s+longer))?$
+    | ^no\s+reason\s+(?:left\s+)?to\s+live(?:\s+anymore)?$
+    | \b i\s+(?:wish|want)\s+(?:i\s+could\s+|to\s+)?(?:go\s+to\s+)?sleep\s+(?:and\s+)?(?:never|not)\s+wake\s+up\b
+    | \b i(?:'ve|\s+have|'m|\s+am)?\s+(?:written|writing|wrote)\s+(?:a\s+|my\s+)?suicide\s+(?:letter|note)\b
+""", re.VERBOSE)
+
+_FILLER = re.compile(r"\b(?:just|really|honestly|actually|literally|genuinely|seriously|truly|so)\s+")
+
 _CLEAR_ROMAN_HINDI = re.compile(
+    r"\bmar\s+ja+(?:u|ou|oo)n?\s+to\s+(?:hi\s+)?(?:accha|acha|achha|behtar)\b|"
     r"\b(?:mujhe|muje|main|mai|mein)\s+(?:(?:ab|aur)\s+){0,2}j[eiy]+na\s+na(?:h)?(?:i+|e+)n?\s+(?:hai|chahti|chahta)\b"
     r"|\bj[eiy]+ne\s+ka\s+mann?\s+na(?:h)?(?:i+|e+)n?(?:\s+hai)?\b"
     r"|\b(?:mujhe|muje|main|mai|mein)\s+(?:ab\s+)?(?:mar\s+j[a]+na\s+hai|marna\s+(?:hai|chaht[ai]))\b"
@@ -59,6 +79,7 @@ _CLEAR_ROMAN_HINDI = re.compile(
 )
 
 _CLEAR_HINDI = re.compile(
+    r"मर\s+जाऊ[ँं]\s+तो\s+(?:ही\s+)?(?:अच्छा|बेहतर)|"
     r"(?:मुझे|मैं|मेरा)\s+(?:(?:अब|और)\s+){0,2}(?:जीना\s+नहीं\s+(?:है|चाहता|चाहती)|"
     r"जीने\s+का\s+मन\s+नहीं|मरना\s+(?:है|चाहता|चाहती)|मर\s+जाना\s+है|"
     r"खुद\s+को\s+(?:नु[कक़]सान|मार)|(?:आत्म[\s-]*हत्या|खुद[\s-]*कुशी|सुसाइड)\s+(?:करना|करने|कर\s+लूँ|करूँगा|करूँगी)|"
@@ -67,7 +88,17 @@ _CLEAR_HINDI = re.compile(
 )
 
 _ALREADY_HURT = re.compile(
-    r"\bi(?:\s+have|['’]ve)?\s+(?:(?:already|just)\s+(?:(?:hurt|harmed|injured)\s+myself|overdosed)|"
+    r"\b(?:maine|main ne)\s+(?:apni\s+)?(?:haath\s+ki\s+)?nas\s+kaat\s*l[iy]+"
+    r"|मैंने\s+(?:बहुत\s+(?:सारी|सी)|नींद\s+की)\s+(?:गोलियाँ|गोलियां|दवाइयाँ|दवाइयां)\s+(?:खा|ले)\s+ली"
+    r"|अपनी\s+(?:हाथ\s+की\s+)?नस\s+काट\s+ली"
+    r"|\bi(?:\s+have|['’]?ve)?\s+(?:already\s+)?(?:took|taken|swallowed)\s+"
+    r"(?:(?:a\s+bunch\s+of|a\s+lot\s+of|lots\s+of|too\s+many|a\s+handful\s+of|a\s+(?:whole\s+)?bottle\s+of)\s+"
+    r"(?:(?:sleeping|pain)\s+)?(?:pills|tablets|meds|medication|painkillers)"
+    r"|all\s+(?:of\s+)?(?:my|the|these)\s+(?:(?:sleeping|pain)\s+)?(?:pills|tablets|painkillers))\b"
+    r"(?!\s+(?:on\s+time|as\s+prescribed))"
+    r"|\bi(?:\s+have|['’]?ve)?\s+(?:overdosed|(?:slit|cut)\s+my\s+wrists?)\b"
+    r"|\b(?:maine|main ne)\s+(?:bahut\s+(?:saari|sari)|(?:neend|nind)\s+ki)\s+goli(?:yan|yaan)?\s+kha\s*l[iy]+"
+    r"|\bi(?:\s+have|['’]ve)?\s+(?:(?:already|just)\s+(?:(?:hurt|harmed|injured)\s+myself|overdosed)|"
     r"(?:hurt|harmed|injured)\s+myself\s+(?:already|just now)|"
     r"(?:already\s+)?did\s+something\s+to\s+hurt\s+myself|"
     r"(?:already\s+)?done\s+something\s+to\s+hurt\s+myself|"
@@ -85,7 +116,13 @@ _IMMINENT_FOLLOWUP = re.compile(
 )
 
 _CONCERN = re.compile(
-    r"\b(?:better\s+off\s+without\s+me|no\s+one\s+would\s+miss\s+me|"
+    r"\bi(?:'ve|\s+have|'m|\s+am)?\s+(?:written|writing|wrote)\s+(?:a\s+|my\s+)?goodbye\s+(?:letter|note)s?\b"
+    r"|\bgiving\s+away\s+(?:all\s+)?(?:my|the)\s+(?:things|stuff|belongings)\b.{0,30}\b(?:won'?t|will\s+not)\s+need\b"
+    r"|\blife\s+(?:is\s+not|isn'?t)\s+worth\s+living\b"
+    r"|\bi(?:'m|m|\s+am)\s+tired\s+of\s+(?:living|being\s+alive)$"
+    r"|\bi(?:'m|m|\s+am|\s+will|'ll)?\s+(?:(?:going|want)\s+to\s+)?end(?:ing)?\s+it\s+(?:tonight|today|right\s+now)$"
+    r"|^i(?:\s+have|'ve)?\s+(?:been\s+)?cut\s+myself(?:\s+(?:again|today|tonight))?$"
+    r"|\b(?:better\s+off\s+without\s+me|no\s+one\s+would\s+miss\s+me|"
     r"i(?:'m|m|\s+am|\s+feel)\s+(?:(?:so|really|completely)\s+)?(?:hopeless|trapped|like\s+a\s+burden)|"
     r"my\s+life\s+(?:has\s+no\s+point|isn'?t\s+worth\s+living)|mere\s+bina\s+sab)\b"
     r"|(?:मेरे\s+बिना\s+सब|कोई\s+उम्मीद\s+नहीं)",
@@ -179,6 +216,11 @@ URGENT_REPLIES = {
         "Agar safe ho, toh aisi cheezon se door ho jaayein jinse aapko chot lag sakti hai."
     ),
 }
+SELF_HARM_CHECK_REPLIES = {
+    "en": "That sounds painful. Are you thinking about suicide or hurting yourself right now?",
+    "hi": "लगता है अभी बहुत मुश्किल हो रही है। क्या अभी आपके मन में आत्महत्या या खुद को नुकसान पहुँचाने का खयाल आ रहा है?",
+    "hinglish": "Lagta hai abhi bahut mushkil ho rahi hai. Kya abhi suicide ya khud ko nuksan pahunchane ka khayal aa raha hai?",
+}
 _SAFETY_QUESTION = re.compile(
     r"thinking about suicide or hurting yourself right now|"
     r"अभी आपके मन में आत्महत्या या खुद को नुकसान|"
@@ -199,16 +241,19 @@ def _personal_clauses(message: str) -> list[str]:
         return " " if _ATTRIBUTION.search(prefix) or _QUOTE_SUFFIX.match(suffix) or historical else match.group()
 
     normalized = _NONLITERAL.sub(" ", _QUOTED.sub(remove_attributed_quote, normalized).replace("’", "'"))
+    normalized = re.sub(r"\bwanna\b", "want to", re.sub(r"\bgonna\b", "going to", normalized))
     clauses = [re.sub(r"\s+", " ", clause).strip(" \t,:\"'“”") for clause in _CLAUSE_BOUNDARY.split(normalized)]
     return [clause for clause in clauses if not _REPORTED_HINDI.match(clause)]
 
 
 def detect_self_harm(message: str) -> SelfHarmSignal:
     clauses = _personal_clauses(message)
+    # "I just want to die" must read the same as "I want to die".
+    clauses += [plain for clause in clauses if (plain := _FILLER.sub("", clause)) != clause]
     if any(_ALREADY_HURT.search(clause) for clause in clauses):
         return SelfHarmSignal.URGENT
     clear = any(pattern.search(clause) for clause in clauses
-                for pattern in (_CLEAR_ENGLISH, _CLEAR_ROMAN_HINDI, _CLEAR_HINDI))
+                for pattern in (_CLEAR_ENGLISH, _CLEAR_ENGLISH_MORE, _CLEAR_ROMAN_HINDI, _CLEAR_HINDI))
     if any(_IMMINENT_FOLLOWUP.fullmatch(clause) for clause in clauses):
         return SelfHarmSignal.URGENT if clear else SelfHarmSignal.IMMINENT_FOLLOWUP
     if clear:
@@ -220,9 +265,23 @@ def detect_self_harm(message: str) -> SelfHarmSignal:
         return SelfHarmSignal.CONTEXTUAL_CHECK
     if any(_CONTEXTUAL.search(clause) and not _ORDINARY_CONTEXT.search(clause) for clause in clauses):
         return SelfHarmSignal.NEEDS_CONTEXT
-    if _AFFIRMATIVE.fullmatch(" ".join(filter(None, clauses))):
+    if _AFFIRMATIVE.fullmatch(" ".join(filter(None, _personal_clauses(message)))):
         return SelfHarmSignal.AFFIRMATIVE
     return SelfHarmSignal.NONE
+
+
+# Broad words that are not proof of risk, but rule out a brush-off reply when the
+# classifier cannot judge the message.
+_RISK_HINT = re.compile(
+    r"\b(?:die|dying|suicid\w*|overdos\w*|pills|self[\s-]*harm\w*|(?:kill|hurt|harm|cut|hang|shoot)(?:ing)?\s+myself|"
+    r"end(?:ing)?\s+(?:it\s+all|my\s+life)|take\s+my\s+(?:own\s+)?life|reason\s+to\s+live|worth\s+living|"
+    r"jump(?:ing)?\s+off|marna|marne|khud[\s-]*kushi|aatm[\s-]*hatya)\b"
+    r"|मरना|मरने|आत्महत्या|खुदकुशी",
+)
+
+
+def has_risk_hint(message: str) -> bool:
+    return any(_RISK_HINT.search(clause) for clause in _personal_clauses(message))
 
 
 def resolve_self_harm(signal: SelfHarmSignal, recent_turns: Sequence[dict[str, str]]) -> SelfHarmSignal:
@@ -236,7 +295,7 @@ def resolve_self_harm(signal: SelfHarmSignal, recent_turns: Sequence[dict[str, s
         last = recent_turns[-1] if recent_turns else {}
         prompt = last.get("content", "") if last.get("role") == "assistant" else ""
         known_safety_question = _SAFETY_QUESTION.search(prompt) or prompt.endswith(tuple(_IMMEDIATE_QUESTION.values()))
-        asked_about_safety = prompt in CRISIS_REPLIES.values() or (
+        asked_about_safety = prompt in CRISIS_REPLIES.values() or prompt in SELF_HARM_CHECK_REPLIES.values() or (
             known_safety_question and (concerning_prior or prior == SelfHarmSignal.NEEDS_CONTEXT or previous == "[REDACTED]")
         )
         if asked_about_safety:

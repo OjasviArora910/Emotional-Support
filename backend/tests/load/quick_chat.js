@@ -43,7 +43,7 @@ function scenariosForProfile() {
       rate_limit: {
         executor: "shared-iterations",
         vus: 1,
-        iterations: Number(__ENV.RATE_LIMIT_REQUESTS || 7),
+        iterations: Number(__ENV.RATE_LIMIT_REQUESTS || 14),
       },
     };
   }
@@ -101,15 +101,14 @@ export default function () {
   } catch (_error) {
     hasError = true;
   }
-  const limited = body && typeof body.reply === "string"
-    && body.reply.startsWith("You've sent too many messages in a minute.");
+  const limited = response.status === 429 && Number(response.headers["Retry-After"]) > 0;
+  const replied = response.status >= 200 && response.status < 300
+    && body && typeof body.reply === "string";
   if (limited) rateLimitedRequests.add(1);
-  if (response.status < 200 || response.status >= 300) hasError = true;
-  if (!body || typeof body.reply !== "string") hasError = true;
+  if (!limited && !replied) hasError = true;
 
   check(response, {
-    "chat returned a JSON reply": (res) => Boolean(body && typeof body.reply === "string"),
-    "chat request succeeded or was rate limited": (res) => res.status >= 200 && res.status < 300,
+    "chat replied or returned 429 with Retry-After": () => Boolean(replied || limited),
   });
   if (hasError) requestErrors.add(1);
   if (profile === "long-context") {

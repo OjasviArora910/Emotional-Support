@@ -20,6 +20,7 @@ from sqlalchemy.orm import Session
 
 load_dotenv()
 from app import main
+from app.services.chat_router import ClassifierResult
 from app.auth import firebase_auth
 from app.db.models import Memory, MemoryEvent, Message, User
 from app.db.session import make_engine
@@ -158,6 +159,10 @@ def harness(engine):
 
 class LearningAndFollowUpTests(unittest.TestCase):
     def setUp(self):
+        # Hermetic routing: never depend on a live classifier call.
+        self.enterContext(patch.object(main, "classify_ambiguous_request", new=AsyncMock(
+            return_value=ClassifierResult(intent="conversation", confidence=0.99),
+        )))
         try:
             self.engine = make_engine()
             with self.engine.connect() as connection:
@@ -181,6 +186,12 @@ class LearningAndFollowUpTests(unittest.TestCase):
         sent = h.chat(token, chat_a, CAT)
         self.assertEqual(sent.status_code, 200)
         return chat_a, sent
+
+    def assert_no_model_call(self, h, token, message):
+        """A fixed reply: no model call, so no check-in or saved fact was sent."""
+        before = len(h.model_calls)
+        self.assertEqual(h.say(token, message).status_code, 200)
+        self.assertEqual(len(h.model_calls), before)
 
     # --- 1. automatic learning and cross-chat recall ---------------------------
     def test_cat_is_learned_from_ordinary_chat_and_recalled_in_a_fresh_chat(self):
@@ -265,16 +276,13 @@ class LearningAndFollowUpTests(unittest.TestCase):
             t0 = h.now
 
             h.now = t0 + timedelta(days=1)  # not due yet (due after 7 days)
-            h.say(a, "Hi")
-            self.assertIsNone(h.last_model_call()["followup"])
+            self.assert_no_model_call(h, a, "Hi")
 
             h.now = t0 + timedelta(days=8)
             h.say(a, CAT_QUESTION)  # a direct question gets the answer context, never a check-in
             self.assertIsNone(h.last_model_call()["followup"])
             self.assertEqual(h.last_model_call()["memories"], [CAT])
-            h.say(a, "What is the capital of France?")  # unrelated direct question
-            self.assertIsNone(h.last_model_call()["followup"])
-            self.assertEqual(h.last_model_call()["memories"], [])
+            self.assert_no_model_call(h, a, "What is the capital of France?")  # out of scope
 
             h.say(a, "Hi Buddy")  # a greeting is the opening
             call = h.last_model_call()
@@ -282,11 +290,9 @@ class LearningAndFollowUpTests(unittest.TestCase):
             self.assertEqual(h.memories(a)[0].last_followed_up_at, t0 + timedelta(days=8))
 
             h.now = t0 + timedelta(days=8, hours=2)  # repeated greeting, new chat
-            h.say(a, "Hello!")
-            self.assertIsNone(h.last_model_call()["followup"])
+            self.assert_no_model_call(h, a, "Hello!")
             h.now = t0 + timedelta(days=20)  # cooldown over, but the same check-in is never repeated
-            h.say(a, "Hey")
-            self.assertIsNone(h.last_model_call()["followup"])
+            self.assert_no_model_call(h, a, "Hey")
 
     def test_cooldown_applies_across_chats_and_different_situations(self):
         with harness(self.engine) as h:
@@ -304,8 +310,7 @@ class LearningAndFollowUpTests(unittest.TestCase):
             h.say(a, "Hi")
             self.assertEqual(h.last_model_call()["followup"], "How is Prii doing now?")  # oldest due situation first
             h.now = t0 + timedelta(days=10)
-            h.say(a, "Hi")  # second situation is due but the 7-day cooldown (across chats) holds
-            self.assertIsNone(h.last_model_call()["followup"])
+            self.assert_no_model_call(h, a, "Hi")  # due, but the 7-day cooldown (across chats) holds
             h.now = t0 + timedelta(days=17)
             h.say(a, "Hi")
             self.assertEqual(h.last_model_call()["followup"], "How did your sister's exam go?")

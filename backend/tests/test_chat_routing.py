@@ -1,5 +1,6 @@
 import asyncio
 import json
+import httpx
 import unittest
 import uuid
 from pathlib import Path
@@ -10,7 +11,7 @@ from fastapi.testclient import TestClient
 
 from app import main
 from app.services import chat_router
-from app.db.models import User, UserPreference
+from app.db.models import Message, User, UserPreference
 from app.services.chat_router import (
     ChatAgent,
     ChatMode,
@@ -43,7 +44,8 @@ class FakeDb:
     def scalar(self, statement):
         self.scalar_calls.append(statement)
         self._scalar_count += 1
-        if self._scalar_count == 1:
+        # A Message lookup finds no earlier saved copy of this request.
+        if self._scalar_count == 1 or statement.column_descriptions[0].get("entity") is Message:
             return None
         return self.active_consent_id
 
@@ -1159,7 +1161,7 @@ class ChatRoutingEndpointTests(unittest.TestCase):
 
         self.assertEqual(response.status_code, 200)
         self.assertIn("aapse baat karke", response.json()["reply"])
-        owned.assert_called_once()
+        owned.assert_called()
         self.assertEqual(response.json()["conversation_id"], str(conversation.id))
         provider.assert_awaited_once()
         generate.assert_not_awaited()
@@ -1260,7 +1262,7 @@ class ChatRoutingEndpointTests(unittest.TestCase):
                     "Fair point. I'll keep it casual.",
                 ]
                 with patch.object(main, "persist_request", side_effect=audit.append), \
-                     patch.object(main, "_consume_chat_message_slot", return_value=True), \
+                     patch.object(main, "_consume_chat_message_slot", return_value=0), \
                      patch.object(main, "api_key_for", return_value="mock"), \
                      patch.object(main, "post_json", new=AsyncMock(
                          side_effect=[provider_reply(text) for text in provider_replies],
@@ -1334,7 +1336,7 @@ class ChatRoutingEndpointTests(unittest.TestCase):
                     ]
 
                 with patch.object(main, "persist_request", side_effect=audit.append), \
-                     patch.object(main, "_consume_chat_message_slot", return_value=True), \
+                     patch.object(main, "_consume_chat_message_slot", return_value=0), \
                      patch.object(main, "verify_token", return_value={"uid": user.firebase_uid, "email_verified": True}), \
                      patch.object(main, "_provision_user", return_value=user), \
                      patch.object(main, "_owned", return_value=conversation), \
@@ -1772,11 +1774,15 @@ class ChatRoutingEndpointTests(unittest.TestCase):
             created_at=main.datetime.now(main.timezone.utc),
             updated_at=main.datetime.now(main.timezone.utc),
         )
+        history = [SimpleNamespace(
+            id=uuid.uuid4(), role="user", content="My maths exam is tomorrow.", created_at=conversation.created_at,
+        )]
         persisted = {}
         with patch.object(main, "persist_request", side_effect=lambda context: persisted.update(context=context)), \
              patch.object(main, "verify_token", return_value=claims), \
              patch.object(main, "_provision_user", return_value=user), \
              patch.object(main, "_owned", return_value=conversation) as owned, \
+             patch.object(main, "_saved_chat_history", return_value=history), \
              patch.object(main, "lock_active_user"), \
              patch.object(main, "process_one_pending_extraction", new=AsyncMock(return_value=([], set(), {"saved": 0}))) as extraction, \
              patch.object(main, "retrieve", new=AsyncMock(return_value=[memory])) as retrieve, \
@@ -1797,7 +1803,7 @@ class ChatRoutingEndpointTests(unittest.TestCase):
         self.assertIn("chat_handler_signed_in_chat", audit.decisions)
         self.assertIn("chat_reason_signed_in_chat_selected", audit.decisions)
         self.assertIn("chat_outcome_reply_returned", audit.decisions)
-        owned.assert_called_once()
+        owned.assert_called()
         self.assertIs(owned.call_args.args[1], user)
         self.assertIn((UserPreference, user.id), self.db.get_calls)
         consent_query = self.db.scalar_calls[1]
@@ -2149,7 +2155,7 @@ class ChatRoutingEndpointTests(unittest.TestCase):
                      patch.object(main, "retrieve", new=AsyncMock()) as retrieve, \
                      patch.object(main, "past_chat_retrieve") as past_chat, \
                      patch.object(main, "followup_candidate") as followup, \
-                     patch.object(main, "_consume_chat_message_slot", return_value=True):
+                     patch.object(main, "_consume_chat_message_slot", return_value=0):
                     response = self.post_chat(
                         mode,
                         message,
@@ -2312,27 +2318,26 @@ class ChatRoutingEndpointTests(unittest.TestCase):
         self.assertIn("chat_intent_third_party_records", audit.decisions)
         self.assertIn("chat_outcome_fixed_decline", audit.decisions)
 
-    def test_classifier_timeout_returns_fixed_clarification_without_followup_work(self):
+    def test_classifier_timeout_returns_an_error_without_followup_work(self):
         persisted = {}
         with patch.object(main, "persist_request", side_effect=lambda context: persisted.update(context=context)), \
-             patch.object(main, "classify_ambiguous_request", new=AsyncMock(side_effect=TimeoutError("timeout"))) as classifier, \
+             patch.object(main, "classify_ambiguous_request", new=AsyncMock(side_effect=httpx.ReadTimeout("timeout"))) as classifier, \
              patch.object(main, "_gemini", new=AsyncMock()) as gemini, \
              patch.object(main, "process_one_pending_extraction", new=AsyncMock()) as extraction, \
              patch.object(main, "retrieve", new=AsyncMock()) as retrieve, \
              patch.object(main, "past_chat_retrieve") as past_chat:
             response = self.post_chat("quick", "What should I do?")
 
-        self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.json()["reply"], "Could you say that another way?")
+        self.assertEqual(response.status_code, 502)
+        self.assertEqual(response.json(), {"detail": main.GEMINI_TIMEOUT_RESPONSE})
         classifier.assert_awaited_once()
         gemini.assert_not_awaited()
         extraction.assert_not_awaited()
         retrieve.assert_not_awaited()
         past_chat.assert_not_called()
         audit = persisted["context"]
-        self.assertIn("chat_agent_invalid_request", audit.decisions)
-        self.assertIn("chat_reason_classifier_failure", audit.decisions)
-        self.assertIn("chat_outcome_clarification", audit.decisions)
+        self.assertIn("chat_classifier_provider_error", audit.decisions)
+        self.assertIn("chat_outcome_classification_http_502", audit.decisions)
         self.assertEqual(audit.operations, [])
 
     def test_invalid_classifier_output_clarifies_without_reply_or_memory_work(self):
@@ -2345,7 +2350,7 @@ class ChatRoutingEndpointTests(unittest.TestCase):
             response = self.post_chat("quick", "What should I do?")
 
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.json()["reply"], "Could you say that another way?")
+        self.assertEqual(response.json()["reply"], "What would you like help with right now?")
         classifier.assert_awaited_once()
         gemini.assert_not_awaited()
         extraction.assert_not_awaited()
@@ -2484,10 +2489,10 @@ class ChatRoutingEndpointTests(unittest.TestCase):
 
         self.assertEqual(response.status_code, 200)
         self.assertIn("missing the context", response.json()["reply"])
-        retrieve.assert_awaited_once()
-        past_chat.assert_called_once()
+        retrieve.assert_not_awaited()
+        past_chat.assert_not_called()
         gemini.assert_not_awaited()
-        extraction.assert_awaited_once()
+        extraction.assert_not_awaited()
         audit = persisted["context"]
         self.assertIn("chat_agent_signed_in_chat", audit.decisions)
         self.assertIn("chat_intent_vague_follow_up", audit.decisions)

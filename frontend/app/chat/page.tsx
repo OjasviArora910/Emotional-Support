@@ -3,6 +3,7 @@ import { FormEvent, type KeyboardEvent as ReactKeyboardEvent, useEffect, useId, 
 import { useSearchParams, useRouter } from 'next/navigation';
 import { Suspense } from 'react';
 import Link from 'next/link';
+import { BuddyLogo } from '../../components/BuddyLogo';
 import { ArrowUp, Heart, Mic, Square, LogOut, Brain, ShieldCheck, Ellipsis } from 'lucide-react';
 import { fetchApi, newRequestId } from '../../lib/api';
 import { createSpeechSession, type SpeechRecognitionLike } from '../../lib/speechRecognition';
@@ -11,6 +12,9 @@ import { BuddyReply } from '../../components/chat/BuddyReply';
 import { authClient } from '../../lib/auth';
 import { useAuth } from '../../components/auth/AuthProvider';
 import styles from './chat-controls.module.css';
+import { LanguageToggle, useT } from '../../lib/i18n';
+import { readChatStream } from '../../lib/chatStream';
+import { SupportResources } from '../../components/chat/SupportResources';
 
 type Msg = { id?: string; role: 'user' | 'assistant'; content: string; created_at?: string };
 type Conversation = { id: string; title: string; updated_at: string };
@@ -159,6 +163,7 @@ function ConversationList({ conversations, selectedId, busy, onSelect, onRename,
   onRename: (conversation: Conversation) => Promise<void>;
   onDelete: (id: string) => Promise<void>;
 }) {
+  const t = useT();
   const [openId, setOpenId] = useState('');
   const menuId = useId();
   const actions = useRef<HTMLDivElement>(null);
@@ -202,7 +207,7 @@ function ConversationList({ conversations, selectedId, busy, onSelect, onRename,
   }
 
   return (
-    <div className={styles.conversationList} aria-label="Saved conversations" role="group">
+    <div className={styles.conversationList} aria-label={t('Saved conversations')} role="group">
       {conversations.map((conversation) => {
         const selected = conversation.id === selectedId;
         const open = conversation.id === openId;
@@ -220,7 +225,7 @@ function ConversationList({ conversations, selectedId, busy, onSelect, onRename,
               onBlur={(event) => {
                 if (open && !event.currentTarget.contains(event.relatedTarget)) setOpenId('');
               }}>
-              <button type="button" className={styles.actionToggle} aria-label={`Actions for ${conversation.title}`}
+              <button type="button" className={styles.actionToggle} aria-label={t('Actions for {title}', { title: conversation.title })}
                 aria-haspopup="menu" aria-expanded={open} aria-controls={open ? menuId : undefined}
                 onClick={() => {
                   if (open) closeAndRestoreFocus();
@@ -241,16 +246,16 @@ function ConversationList({ conversations, selectedId, busy, onSelect, onRename,
                 <Ellipsis size={18} aria-hidden="true" />
               </button>
               {open && (
-                <div id={menuId} role="menu" aria-label={`Actions for ${conversation.title}`}
+                <div id={menuId} role="menu" aria-label={t('Actions for {title}', { title: conversation.title })}
                   className={styles.actionMenu}>
                   <button type="button" role="menuitem" tabIndex={-1} onClick={() => {
                     closeAndRestoreFocus();
                     void onRename(conversation);
-                  }}>Rename</button>
+                  }}>{t('Rename')}</button>
                   <button type="button" role="menuitem" tabIndex={-1} disabled={selected && busy} onClick={() => {
                     closeAndRestoreFocus();
                     void onDelete(conversation.id);
-                  }}>Delete</button>
+                  }}>{t('Delete')}</button>
                 </div>
               )}
             </div>
@@ -262,6 +267,9 @@ function ConversationList({ conversations, selectedId, busy, onSelect, onRename,
 }
 
 function ChatInner() {
+  const t = useT();
+  const [streamedReply, setStreamedReply] = useState('');
+  const [helpOpen, setHelpOpen] = useState(false);
   const { displayName } = useAuth();
   const params = useSearchParams();
   const router = useRouter();
@@ -278,6 +286,7 @@ function ChatInner() {
   const [busy, setBusy] = useState(false);
   const [savingSuggestion, setSavingSuggestion] = useState<number | null>(null);
   const [error, setError] = useState('');
+  const [rateLimit, setRateLimit] = useState<{ until: number; seconds: number } | null>(null);
   const [memoryNotice, setMemoryNotice] = useState('');
   const [persistenceNotice, setPersistenceNotice] = useState('');
   const [suggestions, setSuggestions] = useState<MemorySuggestion[]>([]);
@@ -298,7 +307,8 @@ function ChatInner() {
   const quickReplyLanguage = useRef<ReplyLanguageState | null>(null);
   const savedReplyLanguages = useRef(new Map<string, ReplyLanguageState>());
   const quickContextMode = useRef(mode);
-  const quickContextGeneration = useRef(0);
+  const submissionGeneration = useRef(0);
+  const locallyCreatedConversation = useRef('');
   const pageTypedCharacter = useRef(false);
   const composerForm = useRef<HTMLFormElement>(null);
   const messageInput = useRef<HTMLInputElement>(null);
@@ -326,14 +336,37 @@ function ChatInner() {
     speechSession.current = null;
   }
 
+  function resetComposer() {
+    submissionGeneration.current += 1;
+    busyRef.current = false;
+    setBusy(false);
+    setLoadingOlder(false);
+    setStreamedReply('');
+    cancelSpeechRecording();
+    updateDraft('');
+    setError('');
+    setRateLimit(null);
+    setSuggestions([]);
+    setSafety(false);
+    setMemoryNotice('');
+    setPersistenceNotice('');
+  }
+
   useEffect(() => {
-    let active = true;
-    cancelSpeechRecording(true);
     if (quickContextMode.current !== mode) {
       quickContextMode.current = mode;
-      quickContextGeneration.current += 1;
       clearQuickChatContext();
+      resetComposer();
+    } else if (activeConversation.current !== requestedConversationId) {
+      resetComposer();
     }
+    if (mode === 'account' && requestedConversationId && locallyCreatedConversation.current === requestedConversationId) {
+      locallyCreatedConversation.current = '';
+      return;
+    }
+    let active = true;
+    const generation = submissionGeneration.current;
+    const isCurrent = () => active && generation === submissionGeneration.current;
     activeConversation.current = requestedConversationId;
     if (mode !== 'account') {
       setConversations([]);
@@ -353,6 +386,7 @@ function ChatInner() {
     (async () => {
       try {
         const { data: { session } } = await authClient().auth.getSession();
+        if (!isCurrent()) return;
         if (!session) { router.replace('/login'); return; }
         const headers = { Authorization: `Bearer ${session.access_token}` };
         const listResponse = await fetchApi('/conversations', { headers }, 'chat.load_conversations');
@@ -361,7 +395,7 @@ function ChatInner() {
           throw new Error(details.detail || 'Could not load your conversations. Please refresh and try again.');
         }
         const savedConversations: Conversation[] = await listResponse.json();
-        if (!active) return;
+        if (!isCurrent()) return;
         setConversations(savedConversations);
         const selectedId = requestedConversationId || savedConversations[0]?.id || '';
         if (!selectedId) {
@@ -386,7 +420,7 @@ function ChatInner() {
           throw new Error(statusText);
         }
         const history: Msg[] = await historyResponse.json();
-        if (active && activeConversation.current === selectedId) {
+        if (isCurrent() && activeConversation.current === selectedId) {
           const replyLanguage = historyResponse.headers.get('X-Buddy-Reply-Language-State') as ReplyLanguageState | null;
           if (replyLanguage) savedReplyLanguages.current.set(selectedId, replyLanguage);
           else savedReplyLanguages.current.delete(selectedId);
@@ -397,7 +431,7 @@ function ChatInner() {
           setHasOlderMessages(history.length === 40);
         }
       } catch (requestError) {
-        if (active) {
+        if (isCurrent()) {
           setConversationId('');
           setLoadedConversationId(requestedConversationId);
           setLoadedMode('account');
@@ -405,7 +439,7 @@ function ChatInner() {
           setError(requestError instanceof Error ? requestError.message : 'Could not open this conversation.');
         }
       } finally {
-        if (active) setReady(true);
+        if (isCurrent()) setReady(true);
       }
     })();
     return () => { active = false; };
@@ -415,6 +449,7 @@ function ChatInner() {
     const onPageHide = () => cancelSpeechRecording();
     window.addEventListener('pagehide', onPageHide);
     return () => {
+      submissionGeneration.current += 1;
       window.removeEventListener('pagehide', onPageHide);
       const session = speechSession.current;
       speechSession.current = null;
@@ -463,11 +498,21 @@ function ChatInner() {
 
   useEffect(() => { bottom.current?.scrollIntoView({ behavior: 'smooth' }); }, [messages, busy, suggestions]);
 
+  useEffect(() => {
+    if (!rateLimit) return;
+    const timer = window.setTimeout(() => {
+      const seconds = Math.ceil((rateLimit.until - Date.now()) / 1000);
+      setRateLimit(seconds > 0 ? { until: rateLimit.until, seconds } : null);
+    }, 1000);
+    return () => window.clearTimeout(timer);
+  }, [rateLimit]);
+
   async function send() {
     const text = draftRef.current.trim();
     if (!text || busyRef.current || !ready) return;
     const restoreFocus = Boolean(composerForm.current?.contains(document.activeElement));
-    const contextGeneration = quickContextGeneration.current;
+    const generation = submissionGeneration.current;
+    const isCurrent = () => generation === submissionGeneration.current;
     const quickTurns = mode === 'quick' ? boundQuickChatHistory(quickHistory.current) : [];
     const quickRecallExcerpts = mode === 'quick'
       ? selectQuickChatRecallExcerpts(quickHistory.current, text, quickTurns.length)
@@ -484,6 +529,7 @@ function ChatInner() {
     try {
       if (mode === 'account' && !targetConversationId) {
         const created = await createConversation();
+        if (!isCurrent()) return;
         if (!created) {
           restoreFailedSubmission(text);
           return;
@@ -499,6 +545,7 @@ function ChatInner() {
       let token = '';
       if (mode === 'account') {
         const { data: { session } } = await authClient().auth.getSession();
+        if (!isCurrent()) return;
         if (!session) {
           restoreFailedSubmission(text);
           if (mode !== 'account' || activeConversation.current === targetConversationId) setMessages(previousMessages);
@@ -515,6 +562,7 @@ function ChatInner() {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
+          Accept: 'application/x-ndjson, application/json',
           'X-Request-ID': requestId,
           ...(token ? { Authorization: `Bearer ${token}` } : {}),
         },
@@ -535,11 +583,29 @@ function ChatInner() {
               }),
         }),
       }, 'chat.send');
-      const body = await response.json();
+      const retrySeconds = Number(response.headers.get('Retry-After'));
+      if (isCurrent() && response.status === 429 && Number.isSafeInteger(retrySeconds) && retrySeconds > 0) {
+        restoreFailedSubmission(text);
+        if (mode !== 'account' || activeConversation.current === targetConversationId) {
+          setMessages(previousMessages);
+        }
+        setRateLimit({ until: Date.now() + retrySeconds * 1000, seconds: retrySeconds });
+        return;
+      }
+      const streamed = response.ok && response.headers.get('Content-Type')?.includes('application/x-ndjson');
+      const body = streamed
+        ? await readChatStream(response, (partial) => {
+            if (isCurrent() && (mode !== 'account' || activeConversation.current === targetConversationId)) setStreamedReply(partial);
+          })
+        : await response.json();
+      if (response.ok && mode === 'account' && savedChatRetries.current.get(targetConversationId)?.requestId === requestId) {
+        savedChatRetries.current.delete(targetConversationId);
+      }
+      if (!isCurrent()) return;
       if (!response.ok) throw new Error(body.detail || 'Could not send message.');
-      if (mode === 'account') savedChatRetries.current.delete(targetConversationId);
+      setRateLimit(null);
       const updatedMessages = [...next, { role: 'assistant' as const, content: body.reply }];
-      if (mode === 'quick' && contextGeneration === quickContextGeneration.current) {
+      if (mode === 'quick') {
         if ('reply_language_state' in body) quickReplyLanguage.current = body.reply_language_state;
         const nextTranscript: QuickChatTurn[] = [
           ...quickHistory.current,
@@ -577,16 +643,20 @@ function ChatInner() {
         setSuggestions(body.memory_suggestions || []);
       }
     } catch (requestError) {
+      if (!isCurrent()) return;
       restoreFailedSubmission(text);
       if (mode !== 'account' || activeConversation.current === targetConversationId) {
         setError(requestError instanceof Error ? requestError.message : 'Something went wrong.');
         if (next) setMessages(previousMessages);
       }
     } finally {
-      busyRef.current = false;
-      setBusy(false);
-      if (restoreFocus && composerForm.current?.contains(document.activeElement)) {
-        messageInput.current?.focus({ preventScroll: true });
+      if (isCurrent()) {
+        setStreamedReply('');
+        busyRef.current = false;
+        setBusy(false);
+        if (restoreFocus && composerForm.current?.contains(document.activeElement)) {
+          messageInput.current?.focus({ preventScroll: true });
+        }
       }
     }
   }
@@ -603,11 +673,10 @@ function ChatInner() {
 
   function selectConversation(id: string) {
       if (!id || id === requestedConversationId) return;
-      cancelSpeechRecording(true);
+      resetComposer();
       activeConversation.current = id;
       setReady(false);
       setMessages([]);
-      setError('');
       setConversationId(id);
       setLoadedConversationId('');
       router.push(`/chat?mode=account&conversation_id=${encodeURIComponent(id)}`);
@@ -615,11 +684,13 @@ function ChatInner() {
 
   async function createConversation(): Promise<Conversation | null> {
       if (creatingConversation.current) return null;
+      const generation = submissionGeneration.current;
       cancelSpeechRecording(true);
       creatingConversation.current = true;
       setError('');
       try {
         const { data: { session } } = await authClient().auth.getSession();
+        if (generation !== submissionGeneration.current) return null;
         if (!session) { router.push('/login'); return null; }
         const response = await fetchApi('/conversations', {
           method: 'POST',
@@ -628,10 +699,13 @@ function ChatInner() {
         }, 'chat.create_conversation');
         if (!response.ok) throw new Error('Could not create a conversation.');
         const conversation: Conversation = await response.json();
+        if (generation !== submissionGeneration.current) return null;
         setConversations((current) => [conversation, ...current]);
         setConversationId(conversation.id);
         setLoadedConversationId(conversation.id);
+        setLoadedMode('account');
         activeConversation.current = conversation.id;
+        locallyCreatedConversation.current = conversation.id;
         setMessages([]);
         setSuggestions([]);
         setHasOlderMessages(false);
@@ -639,15 +713,30 @@ function ChatInner() {
         router.push(`/chat?mode=account&conversation_id=${encodeURIComponent(conversation.id)}`);
         return conversation;
       } catch (requestError) {
-        setError(requestError instanceof Error ? requestError.message : 'Could not create conversation.');
+        if (generation === submissionGeneration.current) {
+          setError(requestError instanceof Error ? requestError.message : 'Could not create conversation.');
+        }
         return null;
       } finally {
         creatingConversation.current = false;
       }
   }
 
+  async function startNewSavedChat() {
+    if (creatingConversation.current) return;
+    resetComposer();
+    const generation = submissionGeneration.current;
+    setReady(false);
+    setMessages([]);
+    const created = await createConversation();
+    if (!created && generation === submissionGeneration.current) {
+      setMessages(messages);
+      setReady(true);
+    }
+  }
+
   async function renameConversation(conversation: Conversation) {
-      const title = window.prompt('Conversation name', conversation.title)?.trim();
+      const title = window.prompt(t('Conversation name'), conversation.title)?.trim();
       if (!title || title === conversation.title) return;
       try {
         const { data: { session } } = await authClient().auth.getSession();
@@ -667,7 +756,7 @@ function ChatInner() {
 
   async function deleteConversation(targetId: string) {
       if (deletingConversation.current || (activeConversation.current === targetId && busyRef.current)) return;
-      if (!window.confirm('Delete this conversation and all messages in it? Saved facts on What Buddy remembers will remain.')) return;
+      if (!window.confirm(t('Delete this conversation and all messages in it? Saved facts on What Buddy remembers will remain.'))) return;
       deletingConversation.current = true;
       try {
         const { data: { session } } = await authClient().auth.getSession();
@@ -699,9 +788,11 @@ function ChatInner() {
 
   async function loadOlderMessages() {
       if (!conversationId || !messages[0]?.created_at || loadingOlder) return;
+      const generation = submissionGeneration.current;
       setLoadingOlder(true);
       try {
         const { data: { session } } = await authClient().auth.getSession();
+        if (generation !== submissionGeneration.current) return;
         if (!session) { router.push('/login'); return; }
         const before = encodeURIComponent(messages[0].created_at);
         const response = await fetchApi(`/conversations/${conversationId}/messages?limit=40&before=${before}`, {
@@ -709,14 +800,16 @@ function ChatInner() {
         }, 'chat.load_older_messages');
         if (!response.ok) throw new Error('Could not load older messages.');
         const older: Msg[] = await response.json();
-        if (activeConversation.current === conversationId) {
+        if (generation === submissionGeneration.current && activeConversation.current === conversationId) {
           setMessages((current) => [...older, ...current]);
           setHasOlderMessages(older.length === 40);
         }
       } catch (requestError) {
-        setError(requestError instanceof Error ? requestError.message : 'Could not load older messages.');
+        if (generation === submissionGeneration.current) {
+          setError(requestError instanceof Error ? requestError.message : 'Could not load older messages.');
+        }
       } finally {
-        setLoadingOlder(false);
+        if (generation === submissionGeneration.current) setLoadingOlder(false);
     }
   }
 
@@ -799,16 +892,9 @@ function ChatInner() {
   }
 
   function startNewQuickChat() {
-    quickContextGeneration.current += 1;
+    resetComposer();
     clearQuickChatContext();
-    cancelSpeechRecording(true);
     setMessages([]);
-    setSuggestions([]);
-    setSafety(false);
-    setMemoryNotice('');
-    setPersistenceNotice('');
-    setError('');
-    updateDraft('');
   }
 
   const savedChatList = (
@@ -819,11 +905,11 @@ function ChatInner() {
   return (
     <main className="chatShell">
       <aside className="sidebar">
-        <Link className="brand" href="/"><span className="brandmark"><Heart size={19} /></span> buddy<span className="branddot">.</span></Link>
+        <BuddyLogo />
         <div className="sideMenu">
           {mode === 'account' ? (
             <>
-              <button type="button" className={styles.newConversation} onClick={() => void createConversation()}>+ New conversation</button>
+              <button type="button" className={styles.newConversation} onClick={() => void startNewSavedChat()}>{t('+ New conversation')}</button>
               {savedChatList}
             </>
           ) : (
@@ -831,67 +917,68 @@ function ChatInner() {
               <button
                 type="button"
                 className={styles.newConversation}
-                disabled={busy}
                 onClick={startNewQuickChat}
               >
-                + New Chat
+                {t('+ New Chat')}
               </button>
-              <div className="sideActive">Conversation</div>
+              <div className="sideActive">{t('Conversation')}</div>
             </>
           )}
-          {mode === 'account' && <Link href="/memories"><Brain size={17} /> What Buddy remembers</Link>}
+          {mode === 'account' && <Link href="/memories"><Brain size={17} /> {t('What Buddy remembers')}</Link>}
         </div>
         <div className="sideBottom">
-          {mode === 'account' && <span className={styles.accountName}>{displayName || 'Your account'}</span>}
-          <span><ShieldCheck size={16} /> AI companion · Internal test</span>
+          {mode === 'account' && <span className={styles.accountName}>{displayName || t('Your account')}</span>}
+          <span><ShieldCheck size={16} /> {t('AI companion · Internal test')}</span>
           {mode === 'account'
-            ? <button onClick={logout}><LogOut size={16} /> Sign out</button>
-            : <Link href="/login">Get your own Buddy →</Link>}
+            ? <button onClick={logout}><LogOut size={16} /> {t('Sign out')}</button>
+            : <Link href="/login">{t('Get your own Buddy →')}</Link>}
         </div>
       </aside>
       <section className="chatMain">
         <header className="chatHeader">
-          <div className="mobileBrand">buddy<span className="branddot">.</span></div>
+          <BuddyLogo compact />
           <div className="chatTitle">
-            <strong>{mode === 'account' ? (currentConversation?.title || 'Your Buddy') : 'Buddy'}</strong>
-            <span>{mode === 'quick' ? 'Quick chat · Not saved' : 'Your Buddy · Account memory'}</span>
+            <strong>{mode === 'account' ? (currentConversation?.title || t('Your Buddy')) : 'Buddy'}</strong>
+            <span>{mode === 'quick' ? t('Quick chat · Not saved') : t('Your Buddy · Account memory')}</span>
           </div>
           <div className="headerLinks">
-            {mode === 'account' && <Link href="/memories">Memories</Link>}
-            <Link href="/">Home</Link>
+            <button type="button" className="helpToggle" aria-expanded={safety || helpOpen} onClick={() => setHelpOpen((open) => !open)}>{t('Get help')}</button>
+            <LanguageToggle />
+            {mode === 'account' && <Link href="/memories">{t('Memories')}</Link>}
+            <Link href="/">{t('Home')}</Link>
           </div>
         </header>
         {mode === 'account' && (
           <div className={styles.mobileConversationControls}>
             <details className={styles.mobileConversationList}>
-              <summary>Conversations</summary>
-              {conversations.length ? savedChatList : <p>No conversations yet</p>}
+              <summary>{t('Conversations')}</summary>
+              {conversations.length ? savedChatList : <p>{t('No conversations yet')}</p>}
             </details>
-            <button className={styles.newConversation} type="button" onClick={() => void createConversation()}>+ New</button>
+            <button className={styles.newConversation} type="button" onClick={() => void startNewSavedChat()}>{t('+ New')}</button>
           </div>
         )}
         <div className="messageArea">
           <div className="conversation">
-            {openingRequestedConversation && <div className="welcome"><p>Opening conversation…</p></div>}
+            {openingRequestedConversation && <div className="welcome"><p>{t('Opening conversation…')}</p></div>}
             {mode === 'account' && ready && !conversationId && !requestedConversationId && conversations.length === 0 && messages.length === 0 && (
               <div className="welcome">
                 <div className="welcomeIcon"><Heart size={28} /></div>
-                <h1>Start a conversation.</h1>
-                <p>Your chats will appear here after your first message.</p>
-                <span>No empty conversation is saved when you refresh this page.</span>
+                <h1>{t('Start a conversation.')}</h1>
+                <p>{t('Your chats will appear here after your first message.')}</p>
+                <span>{t('No empty conversation is saved when you refresh this page.')}</span>
               </div>
             )}
             {mode === 'account' && !openingRequestedConversation && hasOlderMessages && (
               <button type="button" className={styles.loadOlder} disabled={loadingOlder} onClick={() => void loadOlderMessages()}>
-                {loadingOlder ? 'Loading…' : 'Load older messages'}
+                {loadingOlder ? t('Loading…') : t('Load older messages')}
               </button>
             )}
             {!openingRequestedConversation && visibleMessages.length === 0 && !(mode === 'account' && ready && !conversationId && !requestedConversationId && conversations.length === 0) && (
               <div className="welcome">
                 <div className="welcomeIcon"><Heart size={28} /></div>
-                <h1>Hey, I&apos;m Buddy.</h1>
-                <p>I&apos;m here to listen. What&apos;s on your mind today?</p>
-                <span>I&apos;m an AI companion, not a therapist.</span>
+                <h1>{t("Hey, I'm Buddy.")}</h1>
+                <p>{t("I'm here to listen. What's on your mind today?")}</p>
+                <span>{t("I'm an AI companion, not a therapist.")}</span>
               </div>
             )}
             {visibleMessages.map((message, index) => (
@@ -900,38 +987,36 @@ function ChatInner() {
               </div>
             ))}
             {mode === 'account' && requestedConversationId && error && ready && !conversationId && (
-              <button type="button" className={styles.newConversation} onClick={() => void createConversation()}>
-                Start a new conversation
+              <button type="button" className={styles.newConversation} onClick={() => void startNewSavedChat()}>
+                {t('Start a new conversation')}
               </button>
             )}
-            {busy && <div className="bubble theirs typing">Buddy is thinking…</div>}
-            {safety && (
-              <div className="safety">
-                If you can’t call emergency services yourself, ask someone nearby to call for you.
-              </div>
-            )}
+            {busy && (streamedReply
+              ? <div className="bubble theirs" aria-live="polite"><BuddyReply text={streamedReply} /></div>
+              : <div className="bubble theirs typing">{t('Buddy is thinking…')}</div>)}
+            {(safety || helpOpen) && <SupportResources />}
             {suggestions.map((suggestion, index) => (
-              <section className="memorySuggestion" key={`${suggestion.content}-${index}`} aria-label="Memory suggestion">
-                <strong>{suggestion.replaces_memory_id ? 'Update an existing memory?' : 'Remember this?'}</strong>
+              <section className="memorySuggestion" key={`${suggestion.content}-${index}`} aria-label={t('Memory suggestion')}>
+                <strong>{suggestion.replaces_memory_id ? t('Update an existing memory?') : t('Remember this?')}</strong>
                 <p>{suggestion.content}</p>
-                <small>{categoryLabels[suggestion.category]}{suggestion.sensitive ? ' · Sensitive detail' : ''}</small>
+                <small>{t(categoryLabels[suggestion.category])}{suggestion.sensitive ? ` · ${t('Sensitive detail')}` : ''}</small>
                 {suggestion.replaces_memory_content && (
-                  <p className="oldMemory">Currently: {suggestion.replaces_memory_content}</p>
+                  <p className="oldMemory">{t('Currently:')} {suggestion.replaces_memory_content}</p>
                 )}
                 {suggestion.requires_consent && (
-                  <p className="consentNotice">This may be sensitive. Choose the consent button only if you explicitly agree to save it.</p>
+                  <p className="consentNotice">{t('This may be sensitive. Choose the consent button only if you explicitly agree to save it.')}</p>
                 )}
                 <div className="memoryActions">
                   <button type="button" disabled={savingSuggestion !== null} onClick={() => void saveSuggestion(suggestion, index)}>
                     {savingSuggestion === index
-                      ? 'Saving…'
+                      ? t('Saving…')
                       : suggestion.requires_consent
-                        ? 'I consent — save for 90 days'
+                        ? t('I consent — save for 90 days')
                         : suggestion.replaces_memory_id
-                          ? 'Replace old detail'
-                          : 'Save for 90 days'}
+                          ? t('Replace old detail')
+                          : t('Save for 90 days')}
                   </button>
-                  <button type="button" disabled={savingSuggestion !== null} onClick={() => dismissSuggestion(index)}>Don&apos;t save</button>
+                  <button type="button" disabled={savingSuggestion !== null} onClick={() => dismissSuggestion(index)}>{t("Don't save")}</button>
                 </div>
               </section>
             ))}
@@ -939,13 +1024,18 @@ function ChatInner() {
           </div>
         </div>
         <div className="composerArea">
-          {error && <div className="error chatError" role="alert">{error}</div>}
-          {persistenceNotice && <div className="error chatError" role="alert">{persistenceNotice}</div>}
-          {memoryNotice && <div className="memoryNotice" role="status">{memoryNotice}</div>}
+          {rateLimit && (
+            <div className="error chatError" role="timer">
+              {t('Try again in {seconds} seconds', { seconds: rateLimit.seconds })}
+            </div>
+          )}
+          {error && <div className="error chatError" role="alert">{t(error)}</div>}
+          {persistenceNotice && <div className="error chatError" role="alert">{t(persistenceNotice)}</div>}
+          {memoryNotice && <div className="memoryNotice" role="status">{t(memoryNotice)}</div>}
           <form ref={composerForm} className="composer" onSubmit={(event: FormEvent<HTMLFormElement>) => { event.preventDefault(); void send(); }}>
             <select
               className={styles.voiceLanguage}
-              aria-label="Voice input language"
+              aria-label={t('Voice input language')}
               value={speechInputLanguage}
               onChange={(event) => setSpeechInputLanguage(event.target.value === 'hi' ? 'hi' : 'en')}
               disabled={recording}
@@ -953,21 +1043,21 @@ function ChatInner() {
               <option value="en">English</option>
               <option value="hi">Hindi</option>
             </select>
-            <button type="button" className={'mic ' + (recording ? 'active' : '')} onClick={mic} aria-label={recording ? 'Stop voice input' : 'Start voice input'}>
+            <button type="button" className={'mic ' + (recording ? 'active' : '')} onClick={mic} aria-label={recording ? t('Stop voice input') : t('Start voice input')}>
               {recording ? <Square size={19} /> : <Mic size={19} />}
             </button>
             <input
               ref={messageInput}
-              aria-label="Your message"
+              aria-label={t('Your message')}
               value={draft}
               onChange={(event) => updateDraft(event.target.value)}
-              placeholder="Message Buddy…"
+              placeholder={t('Message Buddy…')}
               maxLength={5000}
               disabled={!ready}
             />
-            <button className="send" type="submit" disabled={!draft.trim() || busy || !ready} aria-label="Send message"><ArrowUp size={20} /></button>
+            <button className="send" type="submit" disabled={!draft.trim() || busy || !ready} aria-label={t('Send message')}><ArrowUp size={20} /></button>
           </form>
-          <div className="composerFoot">Buddy can make mistakes. For emergencies, contact local services.</div>
+          <div className="composerFoot">{t('Buddy can make mistakes. For emergencies, contact local services.')}</div>
         </div>
       </section>
     </main>

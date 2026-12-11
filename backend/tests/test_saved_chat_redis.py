@@ -203,14 +203,17 @@ class SavedChatRedisTests(unittest.TestCase):
         self.assertEqual(sample(final, "buddy_redis_pending_exchanges"), 0)
         self.assertEqual(sample(final, "buddy_redis_oldest_pending_seconds"), 0)
         self.assertEqual(len(self.committed()), 2)
+        # A new chat's first turn does not retrieve saved context.
+        for source, result in (("saved_memory", "miss"), ("past_chat", "hit")):
+            labels = {"source": source, "result": result}
+            self.assertEqual(sample(final, "buddy_retrieval_total", **labels)
+                             - sample(before, "buddy_retrieval_total", **labels), 0)
         for name, labels in (
-            ("buddy_retrieval_total", {"source": "saved_memory", "result": "miss"}),
-            ("buddy_retrieval_total", {"source": "past_chat", "result": "hit"}),
             ("buddy_saved_chat_worker_commit_failures_total", {}),
             ("buddy_saved_chat_worker_commits_total", {"result": "committed"}),
         ):
             self.assertEqual(sample(final, name, **labels) - sample(before, name, **labels), 1)
-        print(f"Saved Chat metrics: saved_memory=miss past_chat=hit pending=1 "
+        print(f"Saved Chat metrics: pending=1 "
               f"age_seconds={sample(early, 'buddy_redis_oldest_pending_seconds'):.3f}"
               f"->{sample(paused, 'buddy_redis_oldest_pending_seconds'):.3f} "
               "commit_failure=1 pending_after_retry=0")

@@ -1,0 +1,83 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: buddy
+          POSTGRES_HOST_AUTH_METHOD: trust
+          POSTGRES_DB: buddy_test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U buddy" --health-interval 5s --health-timeout 5s --health-retries 10
+      redis:
+        image: redis:7-alpine
+        ports: ["6379:6379"]
+    defaults:
+      run:
+        working-directory: backend
+    env:
+      DATABASE_URL: postgresql+psycopg://buddy@127.0.0.1:5432/buddy_test
+      PGVECTOR_ENABLED: "false"
+      SAVED_CHAT_REDIS_ENABLED: "false"
+      FIREBASE_PROJECT_ID: buddy-ci
+      GEMINI_API_KEY: test-key
+      PYTHONPATH: tests:.
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+      - run: pip install -r requirements.txt pytest
+      # Stops before the optional pgvector revision, which this database does not have.
+      - run: alembic upgrade 0009_saved_chat_purges
+      # The dead proxy makes any accidental call to a real service fail.
+      - name: Tests
+        run: python -m pytest tests -q
+        env:
+          HTTPS_PROXY: http://127.0.0.1:9
+          TEST_RATE_LIMIT_REDIS_URL: redis://127.0.0.1:6379/2
+      - name: Saved Chat Redis tests
+        run: python -m pytest tests/test_saved_chat_redis.py -q
+        env:
+          HTTPS_PROXY: http://127.0.0.1:9
+          REDIS_URL: redis://127.0.0.1:6379/0
+          BUDDY_SAVED_CHAT_TESTS: "1"
+
+  frontend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build
+      - run: npm audit --audit-level=high
+      - name: Browser check
+        run: |
+          npx playwright install --with-deps chromium
+          npm start &
+          timeout 60 sh -c 'until curl -sf http://localhost:3000 >/dev/null; do sleep 1; done'
+          node --test tests/help-language-streaming.test.mjs

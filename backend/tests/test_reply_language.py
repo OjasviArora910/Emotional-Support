@@ -32,7 +32,7 @@ class ReplyLanguageTests(unittest.TestCase):
         self.enterContext(patch.object(main, "_owned", return_value=self.conversation))
         self.enterContext(patch.object(main, "_memory_enabled", return_value=False))
         self.enterContext(patch.object(main.saved_chat, "saved_message", return_value=None))
-        self.enterContext(patch.object(main, "_consume_chat_message_slot", return_value=True))
+        self.enterContext(patch.object(main, "_consume_chat_message_slot", return_value=0))
         self.classify = self.enterContext(patch.object(
             main, "classify_ambiguous_request",
             new=AsyncMock(side_effect=lambda message, **kwargs: ClassifierResult(

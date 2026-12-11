@@ -39,7 +39,7 @@ class ChatMetricsTests(unittest.TestCase):
         with (
             patch.dict(main.app.dependency_overrides, {main.get_db: FakeDb}),
             patch.object(main, "persist_request"),
-            patch.object(main, "_consume_chat_message_slot", return_value=True),
+            patch.object(main, "_consume_chat_message_slot", return_value=0),
             patch.object(gemini_client._daily_call_limiter, "reserve"),
             patch.dict(os.environ, {
                 "BUDDY_METRICS_ENABLED": "true",

@@ -4,7 +4,7 @@ import unittest
 import uuid
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from fastapi.testclient import TestClient
 
@@ -85,27 +85,75 @@ class MessageLimitTests(unittest.TestCase):
         self.client.app.dependency_overrides.clear()
         main._rate_buckets.clear()
 
-    def test_quick_chat_over_limit_returns_fixed_response_without_gemini(self):
-        with patch.dict(os.environ, {"QUICK_CHAT_MESSAGES_PER_MINUTE": "1"}), \
+    def test_quick_chat_default_limit_retry_after_and_slot_recovery(self):
+        clock = Mock(return_value=100.0)
+        with patch.dict(os.environ, {"QUICK_CHAT_MESSAGES_PER_MINUTE": ""}), \
+             patch.object(main, "time", Mock(wraps=main.time, monotonic=clock)), \
              patch.object(main, "persist_request"), \
-             patch.object(main, "_gemini", new=AsyncMock(return_value="A reply.")) as gemini:
-            first = self.client.post("/chat", json={"mode": "quick", "message": "Hello"})
-            self.assertEqual(first.status_code, 200)
+             patch.object(main, "_gemini", new=AsyncMock(return_value="A reply.")) as gemini, \
+             patch.object(main, "classify_ambiguous_request", new_callable=AsyncMock) as classifier:
+            payload = {"mode": "quick", "message": "I had a really rough day."}
+            for _ in range(12):
+                self.assertEqual(self.client.post("/chat", json=payload).status_code, 200)
+            self.assertEqual(gemini.await_count, 12)
             gemini.reset_mock()
 
-            second = self.client.post("/chat", json={"mode": "quick", "message": "Hello again"})
+            clock.return_value = 142.25
+            limited = self.client.post("/chat", json=payload, headers={"Origin": "http://localhost:3000"})
+            self.assertEqual(limited.status_code, 429)
+            self.assertEqual(limited.headers["Retry-After"], "18")
+            self.assertIn("retry-after", limited.headers["Access-Control-Expose-Headers"].lower())
+            self.assertEqual(limited.json(), {"detail": main.CHAT_MESSAGE_LIMIT_RESPONSE})
+            gemini.assert_not_awaited()
+            classifier.assert_not_awaited()
 
-        self.assertEqual(second.status_code, 200)
-        self.assertEqual(second.json()["reply"], main.CHAT_MESSAGE_LIMIT_RESPONSE)
-        gemini.assert_not_awaited()
+            clock.return_value = 160.0
+            self.assertEqual(self.client.post("/chat", json=payload).status_code, 200)
+            gemini.assert_awaited_once()
+
+    def test_quick_chat_respects_override_and_keeps_crisis_response(self):
+        with patch.dict(os.environ, {"QUICK_CHAT_MESSAGES_PER_MINUTE": "1"}), \
+             patch.object(main, "persist_request"), \
+             patch.object(main, "_gemini", new_callable=AsyncMock) as gemini:
+            payload = {"mode": "quick", "message": "Hello"}
+            self.assertEqual(self.client.post("/chat", json=payload).status_code, 200)
+            self.assertEqual(self.client.post(
+                "/chat", json=payload, headers={"X-Forwarded-For": "192.0.2.100", "X-Real-IP": "192.0.2.100"},
+            ).status_code, 429)
+            crisis = self.client.post("/chat", json={"mode": "quick", "message": "i want to commit suicide"})
+            self.assertEqual(crisis.status_code, 200)
+            self.assertTrue(crisis.json()["safety_notice"])
+            self.assertEqual(crisis.json()["reply"], main.CRISIS)
+            gemini.assert_not_awaited()
+
+    def test_local_quick_allowance_only_applies_to_loopback_in_local_environment(self):
+        for environment, host, allowed in (
+            ("local", "127.0.0.1", 3),
+            ("local", "::1", 3),
+            ("local", "192.0.2.1", 1),
+            ("production", "127.0.0.1", 1),
+        ):
+            with self.subTest(environment=environment, host=host), patch.dict(os.environ, {
+                "BUDDY_ENV": environment,
+                "QUICK_CHAT_MESSAGES_PER_MINUTE": "1",
+                "BUDDY_LOCAL_QUICK_CHAT_MESSAGES_PER_MINUTE": "3",
+            }):
+                main._rate_buckets.clear()
+                for _ in range(allowed):
+                    self.assertEqual(main._consume_chat_message_slot("quick", None, host), 0)
+                self.assertGreater(main._consume_chat_message_slot("quick", None, host), 0)
 
     def test_account_message_limit_is_per_verified_user(self):
         first_user = User(id=uuid.uuid4(), firebase_uid="first")
         second_user = User(id=uuid.uuid4(), firebase_uid="second")
-        with patch.dict(os.environ, {"ACCOUNT_CHAT_MESSAGES_PER_MINUTE": "1"}):
-            self.assertTrue(main._consume_chat_message_slot("account", first_user, "same-ip"))
-            self.assertFalse(main._consume_chat_message_slot("account", first_user, "same-ip"))
-            self.assertTrue(main._consume_chat_message_slot("account", second_user, "same-ip"))
+        with patch.dict(os.environ, {
+            "ACCOUNT_CHAT_MESSAGES_PER_MINUTE": "1",
+            "BUDDY_ENV": "local",
+            "BUDDY_LOCAL_QUICK_CHAT_MESSAGES_PER_MINUTE": "90",
+        }):
+            self.assertEqual(main._consume_chat_message_slot("account", first_user, "same-ip"), 0)
+            self.assertGreater(main._consume_chat_message_slot("account", first_user, "same-ip"), 0)
+            self.assertEqual(main._consume_chat_message_slot("account", second_user, "same-ip"), 0)
 
 
 class DailyProviderCallLimitTests(unittest.TestCase):

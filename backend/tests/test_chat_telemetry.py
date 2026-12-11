@@ -13,7 +13,7 @@ from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
 from app import main
-from app.services import audit, gemini_client, telemetry
+from app.services import audit, gemini_client, metrics, telemetry
 from test_chat_routing import FakeDb
 
 
@@ -48,7 +48,7 @@ class ChatTelemetryTests(unittest.TestCase):
         self.client = TestClient(main.app)
         self.enterContext(patch.dict(main.app.dependency_overrides, {main.get_db: FakeDb}))
         self.enterContext(patch.object(main, "persist_request"))
-        self.enterContext(patch.object(main, "_consume_chat_message_slot", return_value=True))
+        self.enterContext(patch.object(main, "_consume_chat_message_slot", return_value=0))
         self.enterContext(patch.dict(os.environ, {
             "GEMINI_CHAT_API_KEY": "synthetic-provider-credential",
             "GEMINI_CLASSIFIER_API_KEY": "synthetic-provider-credential",

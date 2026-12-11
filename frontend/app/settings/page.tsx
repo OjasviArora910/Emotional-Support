@@ -10,6 +10,7 @@ import {
 } from 'firebase/auth';
 import { currentUser, logout } from '../../lib/auth';
 import { fetchApi } from '../../lib/api';
+import { LanguageToggle, useT } from '../../lib/i18n';
 
 type DeletionStatus = {
   status: string;
@@ -28,6 +29,7 @@ async function responseJson(response: Response) {
 }
 
 export default function Settings() {
+  const t = useT();
   const [password, setPassword] = useState('');
   const [confirmation, setConfirmation] = useState('');
   const [receipt, setReceipt] = useState('');
@@ -131,55 +133,55 @@ export default function Settings() {
   return (
     <main className="centerPage">
       <section className="authCard">
-        <Link className="back" href="/chat?mode=account">← Back to chat</Link>
-        <h1>Your settings</h1>
-        <p>Control whether Buddy can automatically save suitable details from account conversations.</p>
-        <Link className="primary" href="/memories">Review memory and consent settings</Link>
+        <Link className="back" href="/chat?mode=account">{t('← Back to chat')}</Link> <LanguageToggle />
+        <h1>{t('Your settings')}</h1>
+        <p>{t('Control whether Buddy can automatically save suitable details from account conversations.')}</p>
+        <Link className="primary" href="/memories">{t('Review memory and consent settings')}</Link>
         <hr />
-        <h2>Delete your account</h2>
-        <p>This permanently removes your Buddy account data and starts retryable Firebase cleanup. Backups expire on their configured schedule; Gemini API calls are stateless and no Gemini-side conversation history is used.</p>
+        <h2>{t('Delete your account')}</h2>
+        <p>{t('This permanently removes your Buddy account data and starts retryable Firebase cleanup. Backups expire on their configured schedule; Gemini API calls are stateless and no Gemini-side conversation history is used.')}</p>
         {!receipt ? (
           <>
             <label>
-              Type DELETE to confirm
+              {t('Type DELETE to confirm')}
               <input value={confirmation} onChange={(event) => setConfirmation(event.target.value)} autoComplete="off" />
             </label>
             {hasPassword && (
               <label>
-                Re-enter your password
+                {t('Re-enter your password')}
                 <input type="password" value={password} onChange={(event) => setPassword(event.target.value)} autoComplete="current-password" />
               </label>
             )}
-            {hasPassword && <button className="primary" type="button" disabled={busy || confirmation !== 'DELETE' || !password} onClick={() => void requestDeletion('password')}>Reauthenticate and delete</button>}
-            {hasGoogle && <button className="google" type="button" disabled={busy || confirmation !== 'DELETE'} onClick={() => void requestDeletion('google')}>Reauthenticate with Google and delete</button>}
-            {!hasPassword && !hasGoogle && <p className="note">Sign in again using your account provider before requesting deletion.</p>}
+            {hasPassword && <button className="primary" type="button" disabled={busy || confirmation !== 'DELETE' || !password} onClick={() => void requestDeletion('password')}>{t('Reauthenticate and delete')}</button>}
+            {hasGoogle && <button className="google" type="button" disabled={busy || confirmation !== 'DELETE'} onClick={() => void requestDeletion('google')}>{t('Reauthenticate with Google and delete')}</button>}
+            {!hasPassword && !hasGoogle && <p className="note">{t('Sign in again using your account provider before requesting deletion.')}</p>}
           </>
         ) : (
           <>
-            <p role="status">Save this receipt before signing out. You can use it to check status for 30 days.</p>
+            <p role="status">{t('Save this receipt before signing out. You can use it to check status for 30 days.')}</p>
             <code style={{ overflowWrap: 'anywhere' }}>{receipt}</code>
             <div className="memoryActions">
-              <button type="button" onClick={() => void copyReceipt()}>{copied ? 'Copy again' : 'Copy receipt'}</button>
-              {!signedOut && <button type="button" onClick={() => void signOutAfterSaving()} disabled={busy}>Sign out of this browser</button>}
+              <button type="button" onClick={() => void copyReceipt()}>{copied ? t('Copy again') : t('Copy receipt')}</button>
+              {!signedOut && <button type="button" onClick={() => void signOutAfterSaving()} disabled={busy}>{t('Sign out of this browser')}</button>}
             </div>
-            {copied && <p role="status">Receipt copied.</p>}
-            {signedOut && <p role="status">Signed out of this browser.</p>}
+            {copied && <p role="status">{t('Receipt copied.')}</p>}
+            {signedOut && <p role="status">{t('Signed out of this browser.')}</p>}
           </>
         )}
-        <h2>Check deletion status</h2>
+        <h2>{t('Check deletion status')}</h2>
         {!receipt && (
           <label>
-            Deletion receipt
+            {t('Deletion receipt')}
             <input value={lookupReceipt} onChange={(event) => setLookupReceipt(event.target.value)} autoComplete="off" spellCheck={false} maxLength={64} />
           </label>
         )}
         <div className="memoryActions">
-          <button type="button" onClick={() => void checkStatus()} disabled={busy || !(receipt || lookupReceipt.trim())}>Check status</button>
+          <button type="button" onClick={() => void checkStatus()} disabled={busy || !(receipt || lookupReceipt.trim())}>{t('Check status')}</button>
         </div>
-        {status && <p role="status">Current status: {status.status}</p>}
+        {status && <p role="status">{t('Current status:')} {status.status}</p>}
         {status && <ul>{Object.entries(status.stores).map(([store, value]) => <li key={store}>{store}: {value}</li>)}</ul>}
-        {busy && <p role="status">Please wait…</p>}
-        {error && <p role="alert" className="error">{error}</p>}
+        {busy && <p role="status">{t('Please wait…')}</p>}
+        {error && <p role="alert" className="error">{t(error)}</p>}
       </section>
     </main>
   );

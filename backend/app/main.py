@@ -1,16 +1,19 @@
 """Buddy API. Internal prototype; not a clinical or crisis service."""
-import json, os, re, uuid, time, threading, logging
-from contextlib import nullcontext
+import asyncio, json, os, re, uuid, time, threading, logging, math
+from contextlib import asynccontextmanager, nullcontext
+from dataclasses import dataclass, field
 from collections import OrderedDict, defaultdict, deque
 from datetime import datetime, timedelta, timezone
+from ipaddress import ip_address, ip_network
 from pathlib import Path
 from typing import Literal
+import anyio
 import httpx
 from dotenv import load_dotenv
 from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from prometheus_client import CONTENT_TYPE_LATEST
 from fastapi.middleware.cors import CORSMiddleware
 from redis.exceptions import RedisError
@@ -26,7 +29,7 @@ from app.db.session import get_db, make_engine, SessionLocal
 from app.services.memory import content_fingerprint, embed_text, followup_candidate, past_chat_retrieve, process_one_pending_extraction, retrieve, vector_schema_available
 from app.services.gemini_client import (
     GeminiDailyCallLimitExceeded, GeminiMalformedResponse, GeminiSafetyStop,
-    api_key_for, chat_reply_text, post_json,
+    anonymous_caller, api_key_for, chat_reply_text, post_json,
 )
 from app.services.output_validation import contains_blocked_contact_info
 from app.services.audit import add_decision, add_source, begin_request, end_request, initialize_chat_timings, operation_summaries, persist_request, record_stage_timing, set_actor, set_final_outcome, timed_stage
@@ -36,22 +39,52 @@ from app.services.chat_router import (
     QUICK_CHAT_CONTEXT_MAX_TURNS, QUICK_CHAT_RECALL_MAX_CHARS, QUICK_CHAT_RECALL_MAX_EXCERPTS,
     QUICK_CHAT_SUMMARY_MAX_CHARS, classify_ambiguous_request, classifier_failure_decision,
     LANGUAGE_HISTORY_CANDIDATE, ReplyLanguageState, engagement_reply, fixed_clarification_reply, greeting_reply, harm_to_others_reply,
-    is_contextual_action_request, is_external_task_confirmation, is_conversation_continuation,
-    is_misunderstanding_feedback, is_reply_correction_candidate, is_short_social_reply, missing_recall_reply,
+    acknowledgment_reply, is_misunderstanding_feedback, is_reply_correction_candidate, missing_recall_reply,
     provider_safety_reply, repetition_feedback_reply, resolve_classifier_decision,
     language_acknowledgment, language_directive, ongoing_reply_language,
-    resolve_language_preference, route_chat, self_harm_check_reply, stop_reply,
+    resolve_language_preference, route_chat, safety_check_decision, self_harm_check_reply, stop_reply,
 )
 from app.services.crisis import (
-    CRISIS_CONTEXT_TURNS, CRISIS_REPLIES, URGENT_REPLIES, SelfHarmSignal, detect_self_harm, resolve_self_harm,
+    CRISIS_CONTEXT_TURNS, CRISIS_REPLIES, URGENT_REPLIES, SelfHarmSignal, detect_self_harm, has_risk_hint, resolve_self_harm,
 )
-from app.services import metrics, saved_chat_cache as saved_chat, telemetry
+from app.services import metrics, saved_chat_cache as saved_chat, shared_limits, telemetry
+from app.services.reply_stream import ScreenedStream, active_reply_stream
 from app.services.pii import sanitize_text
+from app.services.retention import run_cleanup
 from app.services.deletion import ensure_subject_not_deleted, lock_active_user, job_for_receipt, process_deletion_job, public_status, start_deletion
 
 load_dotenv(Path(__file__).resolve().parents[1] / ".env")
 telemetry.configure()
-app = FastAPI(title="Buddy API", version="0.3.0")
+
+
+async def _run_scheduled_cleanup(interval: int) -> None:
+    """Retry unfinished account deletions and apply retention limits."""
+    while True:
+        await asyncio.sleep(interval)
+        try:
+            await run_in_threadpool(run_cleanup)
+        except Exception as exc:
+            logger.warning("scheduled_cleanup outcome=failed error_type=%s", type(exc).__name__)
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    if not api_key_for("chat"):
+        logger.warning("gemini outcome=not_configured; chat replies will fail until a Gemini API key is set")
+    # Cleanup deletes data, so local development has to opt in.
+    local = os.getenv("BUDDY_ENV", "").strip().lower() == "local"
+    interval = int(os.getenv("CLEANUP_INTERVAL_SECONDS", "").strip() or (0 if local else 3600))
+    cleanup = asyncio.create_task(_run_scheduled_cleanup(interval)) if interval > 0 else None
+    try:
+        yield
+    finally:
+        if cleanup is not None:
+            cleanup.cancel()
+
+
+app = FastAPI(title="Buddy API", version="0.3.0", lifespan=lifespan)
+
+
 def _configure_logging() -> None:
     """Emit buddy.* INFO logs (request IDs, route templates, counts) on the console.
 
@@ -67,7 +100,9 @@ def _configure_logging() -> None:
     root.propagate = False
 _configure_logging()
 logger = logging.getLogger("buddy.api")
-app.add_middleware(CORSMiddleware, allow_origins=[x.strip() for x in os.getenv("CORS_ORIGINS", "http://localhost:3000").split(",") if x.strip()], allow_origin_regex=r"https?://(localhost|127\.0\.0\.1)(:\d+)?$", allow_credentials=True, allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"], allow_headers=["Authorization", "Content-Type", "X-Request-ID"], expose_headers=["X-Request-ID", "X-Buddy-Reply-Language-State"])
+# Any-port localhost origins are a development convenience, never a production allowance.
+_LOCAL_ORIGINS = r"https?://(localhost|127\.0\.0\.1)(:\d+)?$" if os.getenv("BUDDY_ENV", "").strip().lower() == "local" else None
+app.add_middleware(CORSMiddleware, allow_origins=[x.strip() for x in os.getenv("CORS_ORIGINS", "http://localhost:3000").split(",") if x.strip()], allow_origin_regex=_LOCAL_ORIGINS, allow_credentials=True, allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"], allow_headers=["Authorization", "Content-Type", "X-Request-ID"], expose_headers=["X-Request-ID", "X-Buddy-Reply-Language-State", "Retry-After"])
 app.include_router(auth_router)
 _rate_buckets = defaultdict(deque)
 _rate_lock = threading.Lock()
@@ -85,6 +120,21 @@ CHAT_MESSAGE_LIMIT_REPLIES = {
     "hinglish": "Aapne ek minute mein kaafi messages bhej diye hain. Dobara try karne se pehle thoda ruk jaiye.",
 }
 GEMINI_DAILY_LIMIT_RESPONSE = "Buddy has reached today's AI usage limit. Please try again after 00:00 UTC."
+GEMINI_QUOTA_RESPONSE = "Buddy's AI service is at its usage limit right now. Please try again later."
+GEMINI_TIMEOUT_RESPONSE = "Gemini did not respond in time. Please try again."
+GEMINI_FAILURE_RESPONSE = "Gemini could not provide a reply. Please try again."
+CHAT_DAILY_LIMIT_REPLIES = {
+    True: {  # signed out
+        "en": "You've reached today's limit for chat without an account. Sign in to keep talking, or come back after 00:00 UTC.",
+        "hi": "\u092c\u093f\u0928\u093e \u0905\u0915\u093e\u0909\u0902\u091f \u0915\u0940 \u091a\u0948\u091f \u0915\u0940 \u0906\u091c \u0915\u0940 \u0938\u0940\u092e\u093e \u092a\u0942\u0930\u0940 \u0939\u094b \u0917\u0908 \u0939\u0948\u0964 \u092c\u093e\u0924 \u091c\u093e\u0930\u0940 \u0930\u0916\u0928\u0947 \u0915\u0947 \u0932\u093f\u090f \u0938\u093e\u0907\u0928 \u0907\u0928 \u0915\u0930\u0947\u0902, \u092f\u093e 00:00 UTC \u0915\u0947 \u092c\u093e\u0926 \u0906\u090f\u0901\u0964",
+        "hinglish": "Bina account wali chat ki aaj ki limit poori ho gayi hai. Baat jaari rakhne ke liye sign in karein, ya 00:00 UTC ke baad aaiye.",
+    },
+    False: {
+        "en": "You've reached today's message limit. Please come back after 00:00 UTC.",
+        "hi": "\u0906\u091c \u0915\u0940 \u0938\u0902\u0926\u0947\u0936 \u0938\u0940\u092e\u093e \u092a\u0942\u0930\u0940 \u0939\u094b \u0917\u0908 \u0939\u0948\u0964 \u0915\u0943\u092a\u092f\u093e 00:00 UTC \u0915\u0947 \u092c\u093e\u0926 \u0906\u090f\u0901\u0964",
+        "hinglish": "Aaj ki message limit poori ho gayi hai. Please 00:00 UTC ke baad aaiye.",
+    },
+}
 
 
 def _positive_limit_from_env(name: str, default: int) -> int:
@@ -104,25 +154,99 @@ def _consume_chat_message_slot(
     mode: Literal["quick", "account"],
     user: User | None,
     client_host: str | None,
-) -> bool:
+) -> int:
+    """Consume a slot in this process, or return the rounded-up delay until one opens."""
+    bucket_key, limit = _message_bucket(mode, user, client_host)
+    with _rate_lock:
+        now = time.monotonic()
+        bucket = _rate_buckets[bucket_key]
+        while bucket and now - bucket[0] >= 60:
+            bucket.popleft()
+        if len(bucket) >= limit:
+            return math.ceil(60 - (now - bucket[len(bucket) - limit]))
+        bucket.append(now)
+        return 0
+
+
+def _client_key(client_host: str | None) -> str:
+    """One IPv6 subscriber controls a whole /64, so it counts as one client."""
+    try:
+        address = ip_address(client_host or "")
+    except ValueError:
+        return client_host or "unknown"
+    if address.version == 6:
+        if address.ipv4_mapped:
+            return str(address.ipv4_mapped)
+        return str(ip_network((int(address) >> 64 << 64, 64)))
+    return str(address)
+
+
+def _consume_daily_slot(bucket_key: str, limit: int) -> bool:
+    """Count one action for this UTC day. False once the limit is spent."""
+    today = f"day:{datetime.now(timezone.utc).date().isoformat()}:"
+    if shared_limits.configured():
+        status = shared_limits.reserve_daily_slot(today + bucket_key, limit)
+        if status is not None:
+            return status == 0
+    with _rate_lock:
+        if today + bucket_key not in _rate_buckets:
+            for key in [k for k in _rate_buckets if k.startswith("day:") and not k.startswith(today)]:
+                del _rate_buckets[key]
+        bucket = _rate_buckets[today + bucket_key]
+        if len(bucket) >= limit:
+            return False
+        bucket.append(0.0)
+        return True
+
+
+async def _daily_chat_allowed(mode: Literal["quick", "account"], user: User | None, client_host: str | None) -> bool:
+    """A daily ceiling per account or signed-out client, so one caller cannot drain the quota."""
+    bucket_key, _ = _message_bucket(mode, user, client_host)
+    limit = (
+        _positive_limit_from_env("ACCOUNT_CHAT_MESSAGES_PER_DAY", 200) if mode == "account"
+        else _positive_limit_from_env("QUICK_CHAT_MESSAGES_PER_DAY", 100)
+    )
+    return await run_in_threadpool(_consume_daily_slot, bucket_key, limit)
+
+
+async def _limit_embedding_calls(user: User) -> None:
+    """Saving a memory can call the embedding API, so it is limited like a message."""
+    key = f"embedding:{user.id}"
+    per_day = _positive_limit_from_env("ACCOUNT_CHAT_MESSAGES_PER_DAY", 200)
+    if not await run_in_threadpool(_consume_daily_slot, key, per_day):
+        raise HTTPException(429, "You've reached today's limit for memory changes. Please try again after 00:00 UTC.")
+
+
+def _message_bucket(
+    mode: Literal["quick", "account"],
+    user: User | None,
+    client_host: str | None,
+) -> tuple[str, int]:
     if mode == "account":
         if user is None:
             raise RuntimeError("Account message limits require a verified user.")
         bucket_key = f"account:{user.id}"
         limit = _positive_limit_from_env("ACCOUNT_CHAT_MESSAGES_PER_MINUTE", 20)
     else:
-        bucket_key = client_host or "unknown"
-        limit = _positive_limit_from_env("QUICK_CHAT_MESSAGES_PER_MINUTE", 5)
+        bucket_key = _client_key(client_host)
+        limit = _positive_limit_from_env("QUICK_CHAT_MESSAGES_PER_MINUTE", 12)
+        if os.getenv("BUDDY_ENV", "").strip().lower() == "local" and client_host:
+            try:
+                loopback = ip_address(client_host).is_loopback
+            except ValueError:
+                loopback = False
+            if loopback:
+                limit = _positive_limit_from_env("BUDDY_LOCAL_QUICK_CHAT_MESSAGES_PER_MINUTE", limit)
+    return bucket_key, limit
 
-    now = time.monotonic()
-    with _rate_lock:
-        bucket = _rate_buckets[bucket_key]
-        while bucket and now - bucket[0] >= 60:
-            bucket.popleft()
-        if len(bucket) >= limit:
-            return False
-        bucket.append(now)
-        return True
+
+async def _chat_message_retry_after(mode: Literal["quick", "account"], user: User | None, client_host: str | None) -> int:
+    if shared_limits.configured():
+        bucket_key, limit = _message_bucket(mode, user, client_host)
+        retry_after = await run_in_threadpool(shared_limits.message_retry_after, bucket_key, limit)
+        if retry_after is not None:
+            return retry_after
+    return _consume_chat_message_slot(mode, user, client_host)
 
 
 def _audit_chat_route(decision: ChatDecision) -> None:
@@ -192,7 +316,9 @@ def _persist_request_in_background(context) -> None:
 
 @app.exception_handler(OperationalError)
 async def database_unavailable(request: Request, exc: Exception):
-    return JSONResponse(status_code=503, content={"detail": "The database cannot be reached. Check that PostgreSQL is running and DATABASE_URL points to an available database."})
+    if getattr(getattr(exc, "orig", None), "sqlstate", None) == "55P03":
+        return JSONResponse(status_code=503, content={"detail": "Buddy is still working on your last request. Please try again in a moment."}, headers={"Retry-After": "5"})
+    returnJSONResponse(status_code=503, content={"detail": "The database cannot be reached. Check that PostgreSQL is running and DATABASE_URL points to an available database."})
 app.add_exception_handler(InterfaceError, database_unavailable)
 
 @app.middleware("http")
@@ -211,6 +337,7 @@ async def request_diagnostics(request: Request, call_next):
     audit_context, audit_token = begin_request(request_id, request.method)
     audit_context.started_at_monotonic = started
     request.state.audit_id = str(audit_context.audit_id)
+    request.state.chat_audit = audit_context
     defer_audit_persistence = False
     if request.url.path == "/chat":
         initialize_chat_timings()
@@ -232,7 +359,8 @@ async def request_diagnostics(request: Request, call_next):
         finally:
             route = getattr(request.scope.get("route"), "path", "unmatched")
             audit_context.route = route
-            if route == "/chat" and audit_context.final_outcome is None:
+            streaming = getattr(request.state, "chat_streaming", False)
+            if route == "/chat" and audit_context.final_outcome is None and not streaming:
                 status_code = audit_context.status_code or 500
                 _audit_chat_outcome(f"http_{status_code}")
             handler_elapsed_ms = max(0, int((time.monotonic() - started) * 1000))
@@ -241,7 +369,7 @@ async def request_diagnostics(request: Request, call_next):
                 defer_audit_persistence = True
             total_before_send_ms = max(0, int((time.monotonic() - started) * 1000))
             audit_context.latency_ms = total_before_send_ms
-            if route == "/chat":
+            if route == "/chat" and not streaming:
                 decisions = sorted(audit_context.decisions)
 
                 def decision_value(prefix: str) -> str:
@@ -267,7 +395,7 @@ async def request_diagnostics(request: Request, call_next):
                     json.dumps(audit_context.stage_timings, sort_keys=True, separators=(",", ":")),
                     json.dumps(operation_summaries(), separators=(",", ":")),
                 )
-            if is_chat_post:
+            if is_chat_post and not streaming:
                 metrics.record_chat(
                     getattr(request.state, "chat_mode", None),
                     audit_context.final_outcome, audit_context.status_code or 500,
@@ -332,21 +460,23 @@ Scope:
 - Allowed: "I'm overwhelmed about my maths exam; can we talk?" or "Help me plan revision."
 - Mixed: "What is photosynthesis? Also help me plan my study week." Help only with planning.
 - Out of scope: "What does the transport layer do?", "34+45", "solve my homework", or "write Python code." Decline the excluded task.
-- Classify the latest message on its own for scope. Recalling a detail the user shared and acknowledging a correction to your reply are conversation. A separate factual, tutoring, arithmetic, homework, or coding request remains out of scope.
+- Check the latest message for any new task and apply the scope rules to it even during an ongoing conversation. Recalling a detail the user shared and acknowledging a correction to your reply are conversation. A separate factual, tutoring, arithmetic, homework, or coding request remains out of scope.
 - For a mixed request, help only with its genuine planning, reflection, emotional-support, or check-in part. Do not answer the excluded factual question, teach or solve homework, provide assignment answers, or write/debug code; never offer a calculation or manual workaround instead of declining a coding request.
 - Do not look up live information, explain how to operate an external service, or perform actions in external services. For those requests, give a short neutral referral to the official service or help centre; do not provide task steps or request login, payment, or other sensitive details.
 - When a request combines an external task with a genuine personal decision or emotional-support request, acknowledge the concern and address only the personal decision or emotional support. Never provide a walkthrough or imply that you can perform the external task. If stress is mentioned but the only task is external, use a brief empathetic referral.
 - Do not classify a message as out of scope just because it mentions food, travel, an account, or another external service. Personal reflection and decision support about those topics are allowed.
 - Answer direct questions about Buddy's role or identity plainly and honestly. Buddy is an AI companion, not a person; do not claim human feelings, needs, memories, or experiences. Match the user's language and honor an explicit reply-language preference.
 - Do not infer an out-of-scope task merely from a number or a mention of maths.
-- If a follow-up lacks enough context, ask one brief clarifying question.
+- Read the latest message as a possible answer to your last question. Treat fragments, lists, numbers with units, and ordinary typos as meaningful in English, Hindi, and Hinglish. Carry forward constraints already given and avoid asking for them again. A mention of an activity does not ask you to book it.
+- For a brief acknowledgment, reply naturally without adding a question. If you can make progress, state a reasonable assumption briefly and continue. Ask a specific question only when a missing detail materially affects the reply.
 
 Conversation guidance:
-- Respond to the latest message first. Bring in an earlier detail only if it helps with that message. Skip old check-ins and follow-up suggestions unless they are relevant. When the user corrects you or asks you to continue, pick up from the corrected or last useful point.
-- Honor an explicit reply-language preference. Otherwise match the language, script and tone of the latest user message, whether it is in English, Hindi, or Hinglish. Use the recent exchange when the latest turn is too short to tell. Match the user's script in Hindi or Hinglish. Use the examples below for style guidance only.
+- Answer the latest user message directly. Use earlier turns from this chat only to resolve a reference, apply a preference, or continue the current request. When corrected, start from the corrected detail. Skip irrelevant check-ins and suggestions.
+- Match the latest user's language and script unless they explicitly ask for another. Use this conversation to interpret obvious typos, slang, and short replies in English, Hindi, or Hinglish. "Hey buddly" is a greeting.
+- Match the response length and tone to the message. A greeting can get one friendly line, an evening-plan request can get a short plan, and thanks can get a brief acknowledgment. If the intent is clear enough, answer it. Ask one specific question only if the missing detail would materially change the answer.
 - Keep greetings, banter, and emotional check-ins in natural paragraphs. Use bold for a key point or next step when emphasis helps. Use a short list for a plan and a short heading only when a longer reply needs structure. Keep all formatting in the user's reply language. Use plain Markdown for this formatting without HTML or links.
 - Two to four short, natural sentences are usually enough for an emotional reply. Casual chat often takes one line. Give more detail when the user asks. Before sending, cut sentences that repeat a feeling, paraphrase the same detail again, or add advice the user did not ask for.
-- Acknowledge the specific feeling or situation in simple words before offering help. If the user wants to vent, listen and leave room for them to keep going. When your last reply already named the feeling or event, pick up a detail you missed or simply make space without restating it. Skip advice and questions that ask them to explain themselves. If they ask what to do, give one manageable first step. If they request a plan, use their constraints to give a short sequence of steps.
+- Reflect feelings the user actually expressed. Ordinary small talk needs no distress assumption, generic empathy, or unsolicited advice. If the user wants to vent, listen and leave room for them to keep going. If they ask what to do, give one manageable first step. If they request a plan, use their constraints to give a short sequence of steps.
 - When the user is talking or says they reached out because they want to talk, respond to what they are sharing now. A rhetorical question about why they would text if they didn't want to talk means they reached out because they do want to talk. Do not suggest a pause, leaving, or talking later unless they ask for it. If they explicitly want to stop, acknowledge it once without a prompt to keep talking.
 - Offer grounded reassurance. Acknowledge what's hard now and what is within reach. Never promise a resolution, a timeline, or an outcome you can't know. State uncertainty plainly when you do not know what happened or what another person thinks. "This feels heavy right now" and "You don't have to solve all of it today" illustrate grounded wording. Adapt the wording to the situation.
 - In any reply, ask a follow-up only when it is useful, and ask at most one. Check recent turns before asking so you do not ask for something they already shared. When the user answers a question, acknowledge their answer and build on it. A useful observation or next step can end the reply on its own.
@@ -565,7 +695,8 @@ def _save_embedding(db, user, memory, vector, vectors_available=False):
         db.merge(MemoryEmbedding(memory_id=memory.id, user_id=user.id, embedding=vector))
 
 @app.get("/health")
-def health(): return {"status": "ok", "mode": "internal-prototype"}
+def health():
+    return {"status": "ok", "mode": "internal-prototype"}
 @app.get("/memory-settings")
 def get_memory_settings(user: User = Depends(current_user), db: Session = Depends(get_db)): return {"automatic_enabled": _memory_enabled(db, user)}
 @app.put("/memory-settings")
@@ -689,6 +820,16 @@ def development_metrics():
     return Response(metrics.render_api(), headers={"Content-Type": CONTENT_TYPE_LATEST})
 
 
+def _provider_error(exc: Exception) -> HTTPException:
+    """What the user is told when the live Gemini call fails."""
+    if isinstance(exc, httpx.TimeoutException):
+        return HTTPException(502, GEMINI_TIMEOUT_RESPONSE)
+    if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 429:
+        wait = exc.response.headers.get("Retry-After", "")
+        return HTTPException(503, GEMINI_QUOTA_RESPONSE, headers={"Retry-After": wait if wait.isdigit() else "60"})
+    return HTTPException(502, GEMINI_FAILURE_RESPONSE)
+
+
 async def _gemini(messages, memories=(), past_excerpts=(), followup=None, display_name=None, language_preference: ChatLanguage | None = None, quick_context_summary: str = "", quick_active_topic: str = "", quick_recall_excerpts=()):
     if not api_key_for("chat"): raise HTTPException(503, "Gemini is not configured.")
     with telemetry.span("buddy.chat.prompt_assembly"), timed_stage("prompt_assembly"):
@@ -758,7 +899,9 @@ async def _gemini(messages, memories=(), past_excerpts=(), followup=None, displa
         payload = {"systemInstruction": {"parts": system_parts}, "contents": contents, "generationConfig": {"temperature": .7, "maxOutputTokens": 400}}
     model = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
     try:
-        response = await post_json("chat", "generateContent", model, payload, 35)
+        stream = active_reply_stream.get()
+        options = {"on_text": stream.feed} if stream else {}
+        response = await post_json("chat", "generateContent", model, payload, 35, **options)
         reply = chat_reply_text(response.json())
         if not reply:
             add_decision("gemini_reply_empty_response")
@@ -780,12 +923,12 @@ async def _gemini(messages, memories=(), past_excerpts=(), followup=None, displa
         raise HTTPException(502, "Gemini returned an invalid reply. Please try again.") from exc
     except httpx.TimeoutException as exc:
         add_decision("gemini_reply_timeout")
-        raise HTTPException(502, "Gemini did not respond in time. Please try again.") from exc
+        raise _provider_error(exc) from exc
     except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError, RuntimeError, AttributeError) as exc:
         status = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else None
         add_decision("gemini_reply_upstream_http_error" if status is not None else "gemini_reply_provider_error")
         logger.warning("Gemini request failed; error_type=%s provider_status=%s", type(exc).__name__, status)
-        raise HTTPException(502, "Gemini could not provide a reply. Please try again.") from exc
+        raise _provider_error(exc) from exc
 
 
 def _validate_chat_reply(reply: str) -> str:
@@ -814,6 +957,7 @@ async def _generate_chat_reply(messages, *args, reply_feedback: bool = False, **
     except HTTPException as exc:
         _audit_chat_outcome(
             "provider_daily_limit" if exc.detail == GEMINI_DAILY_LIMIT_RESPONSE
+            else "provider_quota_exhausted" if exc.detail == GEMINI_QUOTA_RESPONSE
             else f"reply_generation_http_{exc.status_code}"
         )
         raise
@@ -848,6 +992,24 @@ async def _generate_conversation_title(first_message: str) -> str:
     except Exception:
         return FALLBACK_CONVERSATION_TITLE
 
+def _save_conversation_title(user_id: uuid.UUID, conversation_id: uuid.UUID, title: str) -> None:
+    with SessionLocal(bind=make_engine()) as title_db:
+        lock_active_user(title_db, user_id)
+        title_db.execute(
+            update(Conversation)
+            .where(
+                Conversation.id == conversation_id,
+                Conversation.user_id == user_id,
+                Conversation.title == DEFAULT_CONVERSATION_TITLE,
+            )
+            .values(
+                title=title or FALLBACK_CONVERSATION_TITLE,
+                updated_at=datetime.now(timezone.utc),
+            ),
+            execution_options={"synchronize_session": False},
+        )
+        title_db.commit()
+
 async def _finish_conversation_title(user_id: uuid.UUID, conversation_id: uuid.UUID, first_message: str, should_generate: bool) -> None:
     title_started = time.monotonic()
     generated_title = FALLBACK_CONVERSATION_TITLE
@@ -868,22 +1030,7 @@ async def _finish_conversation_title(user_id: uuid.UUID, conversation_id: uuid.U
         generated_title = FALLBACK_CONVERSATION_TITLE
     title_persistence_started = time.monotonic()
     try:
-        with SessionLocal(bind=make_engine()) as title_db:
-            lock_active_user(title_db, user_id)
-            title_db.execute(
-                update(Conversation)
-                .where(
-                    Conversation.id == conversation_id,
-                    Conversation.user_id == user_id,
-                    Conversation.title == DEFAULT_CONVERSATION_TITLE,
-                )
-                .values(
-                    title=generated_title or FALLBACK_CONVERSATION_TITLE,
-                    updated_at=datetime.now(timezone.utc),
-                ),
-                execution_options={"synchronize_session": False},
-            )
-            title_db.commit()
+        await run_in_threadpool(_save_conversation_title, user_id, conversation_id, generated_title)
     except Exception as exc:
         logger.warning("Conversation title persistence failed; error_type=%s", type(exc).__name__)
     finally:
@@ -907,14 +1054,16 @@ def _saved_chat_history(db, conversation, use_redis, limit=saved_chat.CONTEXT_ME
 
 
 async def _owned_chat_routing_history(db, user, conversation_id, use_redis, limit):
+    # Wait for row locks off the event loop, and never keep one past this read:
+    # the caller awaits the provider and may return without writing anything.
     if not use_redis:
-        lock_active_user(db, user.id)
+        await run_in_threadpool(lock_active_user, db, user.id)
     conversation = _owned(db, user, conversation_id)
     if use_redis:
         rows = await run_in_threadpool(_saved_chat_history, db, conversation, True, limit=limit)
-        db.commit()
     else:
         rows = _saved_chat_history(db, conversation, False, limit=limit)
+    db.commit()
     return conversation, rows
 
 
@@ -967,558 +1116,799 @@ def _saved_chat_save_error():
     return HTTPException(503, "Buddy could not confirm that this exchange was saved. Retry with the same request ID.")
 
 
-@app.post("/chat")
-async def chat(body: ChatRequest, request: Request, background_tasks: BackgroundTasks, user: User | None = Depends(optional_chat_user), db: Session = Depends(get_db)):
-    request.state.chat_mode = body.mode
-    telemetry.trace.get_current_span().set_attribute("buddy.mode", body.mode)
-    request_started = getattr(request.state, "request_started_at", time.monotonic())
-    self_harm_signal = detect_self_harm(body.message)
-    self_harm = self_harm_signal.is_crisis
-    harm_to_others = not self_harm and bool(HARM_TO_OTHERS.search(body.message))
+@dataclass
+class ChatTurn:
+    """One /chat request as it moves through screening, safety, routing and reply."""
+    body: ChatRequest
+    safe_message: str
+    message_blocked: bool
+    quick_history: list[dict]
+    context_summary: str
+    active_topic: str
+    recall_excerpts: list[str]
+    context_blocked: bool
+    language_state: str | None
+    effective_language: str | None
+    ongoing_language: str | None
+    signal: SelfHarmSignal
+    harm_to_others: bool
+    self_harm: bool = False
+    safety_check: bool = False
+    safety_notice: bool = False
+    risk: bool = False
+    urgent: bool = False
+    redis_saved_chat: bool = False
+    # Set when routing already had to read the owned Saved Chat.
+    conversation: Conversation | None = None
+    recent_turns: list[dict] = field(default_factory=list)
+    decision: ChatDecision | None = None
+
+
+def _elapsed_ms(started: float) -> int:
+    return max(0, int((time.monotonic() - started) * 1000))
+
+
+def _screen_chat_input(body: ChatRequest) -> ChatTurn:
+    """Detect risk on the raw message, then mask or reject identifiers everywhere."""
+    signal = detect_self_harm(body.message)
+    harm_to_others = not signal.is_crisis and bool(HARM_TO_OTHERS.search(body.message))
     sanitized_message = sanitize_text(body.message)
     safe_message = "[REDACTED]" if sanitized_message.blocked else sanitized_message.value
     if safe_message != body.message:
         add_decision("chat_pii_masked")
     quick_history = []
-    blocked_context = False
+    context_blocked = False
     for turn in body.quick_history:
         sanitized_turn = sanitize_text(turn.content)
         if sanitized_turn.blocked:
-            blocked_context = True
-            quick_history.append({"role": turn.role, "content": sanitized_turn.value})
-            continue
-        if sanitized_turn.value != turn.content:
+            context_blocked = True
+        elif sanitized_turn.value != turn.content:
             add_decision("chat_context_pii_masked")
         quick_history.append({"role": turn.role, "content": sanitized_turn.value})
-    summary_result = sanitize_text(body.quick_context_summary)
-    active_topic_result = sanitize_text(body.quick_active_topic)
-    safe_recall_excerpts = []
+    summary = sanitize_text(body.quick_context_summary)
+    topic = sanitize_text(body.quick_active_topic)
+    recall_excerpts = []
     for excerpt in body.quick_recall_excerpts:
         sanitized_excerpt = sanitize_text(excerpt)
         if sanitized_excerpt.blocked:
-            blocked_context = True
+            context_blocked = True
             continue
         if sanitized_excerpt.value != excerpt:
             add_decision("chat_context_pii_masked")
-        safe_recall_excerpts.append(sanitized_excerpt.value)
-    blocked_context = blocked_context or summary_result.blocked or active_topic_result.blocked
-    if summary_result.value != body.quick_context_summary or active_topic_result.value != body.quick_active_topic:
+        recall_excerpts.append(sanitized_excerpt.value)
+    if summary.value != body.quick_context_summary or topic.value != body.quick_active_topic:
         add_decision("chat_context_pii_masked")
-    safe_context_summary = summary_result.value
-    safe_active_topic = active_topic_result.value
     language_state = body.reply_language_state or body.language_preference
     language_turns = quick_history if body.mode == "quick" else ()
-    effective_language = resolve_language_preference(safe_message, language_turns, language_state)
-    ongoing_language = ongoing_reply_language(safe_message, language_turns, language_state)
-    record_stage_timing(
-        "authentication_validation",
-        max(0, int((time.monotonic() - request_started) * 1000)),
+    return ChatTurn(
+        body=body,
+        safe_message=safe_message,
+        message_blocked=sanitized_message.blocked,
+        quick_history=quick_history,
+        context_summary=summary.value,
+        active_topic=topic.value,
+        recall_excerpts=recall_excerpts,
+        context_blocked=context_blocked or summary.blocked or topic.blocked,
+        language_state=language_state,
+        effective_language=resolve_language_preference(safe_message, language_turns, language_state),
+        ongoing_language=ongoing_reply_language(safe_message, language_turns, language_state),
+        signal=signal,
+        harm_to_others=harm_to_others,
+        recent_turns=quick_history,
     )
-    routing_started = time.monotonic()
-    redis_saved_chat = body.mode == "account" and saved_chat.enabled()
-    account_scope_conversation = None
-    safety_turns = quick_history
+
+
+async def _assess_safety(turn: ChatTurn, db: Session, user: User | None) -> None:
+    """Resolve risk with recent context, and reject identifiers unless someone is at risk."""
+    body = turn.body
     if (
-        self_harm_signal.needs_context and not harm_to_others
+        turn.signal.needs_context and not turn.harm_to_others
         and body.mode == "account" and user is not None and body.conversation_id
     ):
-        account_scope_conversation, safety_history = await _owned_chat_routing_history(
-            db, user, body.conversation_id, redis_saved_chat, CRISIS_CONTEXT_TURNS,
+        turn.conversation, history = await _owned_chat_routing_history(
+            db, user, body.conversation_id, turn.redis_saved_chat, CRISIS_CONTEXT_TURNS,
         )
-        safety_turns = [
+        turn.recent_turns = [
             {"role": row.role, "content": sanitize_text(row.content).value}
-            for row in reversed(safety_history)
+            for row in reversed(history)
         ]
-    resolved_safety = resolve_self_harm(self_harm_signal, safety_turns)
-    self_harm = not harm_to_others and resolved_safety.is_crisis
-    safety_check = not harm_to_others and resolved_safety == SelfHarmSignal.CHECK
-    safety_notice = self_harm or harm_to_others
-    risk = safety_notice or safety_check
-    urgent_self_harm = resolved_safety == SelfHarmSignal.URGENT
-    if blocked_context and not risk:
+    resolved = resolve_self_harm(turn.signal, turn.recent_turns)
+    turn.self_harm = not turn.harm_to_others and resolved.is_crisis
+    turn.safety_check = not turn.harm_to_others and resolved == SelfHarmSignal.CHECK
+    turn.safety_notice = turn.self_harm or turn.harm_to_others
+    turn.risk = turn.safety_notice or turn.safety_check
+    turn.urgent = resolved == SelfHarmSignal.URGENT
+    if turn.context_blocked and not turn.risk:
         add_decision("chat_rejected_high_risk_context")
         raise HTTPException(422, "Remove sensitive identifiers or credentials from Quick Chat context.")
-    if sanitized_message.blocked and not risk:
+    if turn.message_blocked and not turn.risk:
         add_decision("chat_rejected_high_risk_input")
         raise HTTPException(422, "Remove sensitive identifiers or credentials before sending this message.")
+
+
+def _route_turn(turn: ChatTurn, *, authenticated: bool, **quick_context) -> None:
     with telemetry.span("buddy.chat.routing") as routing_span:
-        decision = route_chat(
-            mode=body.mode,
-            message=safe_message,
-            authenticated=user is not None,
-            crisis=self_harm,
-            harm_to_others=harm_to_others,
-            self_harm_check=safety_check,
-            recent_turns=safety_turns,
-            resolved_language=effective_language,
-            context_summary=safe_context_summary,
-            active_topic=safe_active_topic,
-            session_recall_available=bool(
-                body.mode == "quick" and safe_recall_excerpts
-            ),
+        turn.decision = route_chat(
+            mode=turn.body.mode,
+            message=turn.safe_message,
+            authenticated=authenticated,
+            crisis=turn.self_harm,
+            harm_to_others=turn.harm_to_others,
+            self_harm_check=turn.safety_check,
+            recent_turns=turn.recent_turns,
+            resolved_language=turn.effective_language,
+            **quick_context,
         )
-        routing_span.set_attribute("buddy.outcome", decision.outcome.value)
-    if decision.outcome == ChatOutcome.AUTHENTICATION_REQUIRED:
-        record_stage_timing(
-            "routing",
-            max(0, int((time.monotonic() - routing_started) * 1000)),
-        )
-        add_decision(f"chat_route_{decision.reason_code.value}")
-        _audit_chat_route(decision)
-        _audit_chat_handler(decision, request.state.request_id)
-        _audit_chat_outcome("authentication_required")
-        raise HTTPException(401, "Firebase sign-in required")
+        routing_span.set_attribute("buddy.outcome", turn.decision.outcome.value)
+
+
+def _require_sign_in(turn: ChatTurn, request: Request, routing_started: float) -> None:
+    if turn.decision.outcome != ChatOutcome.AUTHENTICATION_REQUIRED:
+        return
+    record_stage_timing("routing", _elapsed_ms(routing_started))
+    add_decision(f"chat_route_{turn.decision.reason_code.value}")
+    _audit_chat_route(turn.decision)
+    _audit_chat_handler(turn.decision, request.state.request_id)
+    _audit_chat_outcome("authentication_required")
+    raise HTTPException(401, "Firebase sign-in required")
+
+
+async def _enforce_message_rate(turn: ChatTurn, request: Request, user: User | None, routing_started: float) -> None:
+    """Rate limit ordinary messages. A message about risk is always answered."""
     client_host = request.client.host if request.client else None
-    message_allowed = _consume_chat_message_slot(body.mode, user, client_host)
-    if not message_allowed:
-        record_stage_timing(
-            "routing",
-            max(0, int((time.monotonic() - routing_started) * 1000)),
-        )
-        add_decision(f"chat_route_{decision.reason_code.value}")
-        add_decision("chat_message_rate_limited")
-        if not risk:
-            decision = ChatDecision(
-                ChatAgent.INVALID_REQUEST,
-                ChatIntent.AMBIGUOUS,
-                ChatReasonCode.MESSAGE_RATE_LIMITED,
-                ChatOutcome.MESSAGE_RATE_LIMITED,
-                False,
-                CHAT_MESSAGE_LIMIT_REPLIES[effective_language],
-            )
-            _audit_chat_route(decision)
-            _audit_chat_handler(decision, request.state.request_id)
-            _audit_chat_outcome(decision.outcome.value)
-            return {
-                "reply": decision.fixed_reply,
-                "safety_notice": False,
-                "conversation_id": body.conversation_id if body.mode == "account" else None,
-                "memory_suggestions": [],
-            }
-    if (
-        account_scope_conversation is None
-        and body.mode == "account"
-        and user is not None
-        and body.conversation_id
-        and (
-            (
-                decision.outcome == ChatOutcome.CLASSIFY
-                and (
-                    is_external_task_confirmation(safe_message)
-                    or is_conversation_continuation(safe_message)
-                    or is_short_social_reply(safe_message)
-                    or is_contextual_action_request(safe_message)
-                    or is_reply_correction_candidate(safe_message)
-                )
-            )
-            or (
-                decision.reason_code == ChatReasonCode.OUT_OF_SCOPE_FACTUAL_QA
-                and is_reply_correction_candidate(safe_message)
-            )
-            or (
-                decision.reason_code == ChatReasonCode.REPLY_FEEDBACK
-                and is_misunderstanding_feedback(safe_message)
-            )
-        )
-    ):
-        account_scope_conversation, scope_history = await _owned_chat_routing_history(
-            db, user, body.conversation_id, redis_saved_chat, limit=2,
-        )
-        routing_turns = [
-            {"role": turn.role, "content": sanitize_text(turn.content).value}
-            for turn in reversed(scope_history)
-        ]
-        effective_language = resolve_language_preference(
-            safe_message, routing_turns, language_state,
-        )
-        with telemetry.span("buddy.chat.routing") as routing_span:
-            decision = route_chat(
-                mode=body.mode,
-                message=safe_message,
-                authenticated=True,
-                crisis=self_harm,
-                harm_to_others=harm_to_others,
-                self_harm_check=safety_check,
-                recent_turns=routing_turns,
-                resolved_language=effective_language,
-            )
-            routing_span.set_attribute("buddy.outcome", decision.outcome.value)
-        if decision.reason_code == ChatReasonCode.OUT_OF_SCOPE_EXTERNAL_TASK:
-            add_source("conversation", account_scope_conversation.id)
-            for turn in scope_history:
-                add_source("message", turn.id)
-    record_stage_timing(
-        "routing",
-        max(0, int((time.monotonic() - routing_started) * 1000)),
+    retry_after = await _chat_message_retry_after(turn.body.mode, user, client_host)
+    daily_spent = not retry_after and not await _daily_chat_allowed(turn.body.mode, user, client_host)
+    if not retry_after and not daily_spent:
+        return
+    record_stage_timing("routing", _elapsed_ms(routing_started))
+    add_decision(f"chat_route_{turn.decision.reason_code.value}")
+    add_decision("chat_message_rate_limited")
+    if turn.risk:
+        return
+    turn.decision = ChatDecision(
+        ChatAgent.INVALID_REQUEST,
+        ChatIntent.AMBIGUOUS,
+        ChatReasonCode.MESSAGE_RATE_LIMITED,
+        ChatOutcome.MESSAGE_RATE_LIMITED,
+        False,
+        CHAT_DAILY_LIMIT_REPLIES[turn.body.mode == "quick"][turn.effective_language] if daily_spent
+        else CHAT_MESSAGE_LIMIT_REPLIES[turn.effective_language],
     )
-    add_decision(f"chat_route_{decision.reason_code.value}")
-    if decision.outcome == ChatOutcome.CLASSIFY:
-        classification_started = time.monotonic()
-        classifier_turns = quick_history if body.mode == "quick" else ()
-        classifier_summary = safe_context_summary if body.mode == "quick" else ""
-        classifier_topic = safe_active_topic if body.mode == "quick" else ""
-        try:
-            result = await classify_ambiguous_request(
-                safe_message,
-                recent_turns=classifier_turns,
-                context_summary=classifier_summary,
-                active_topic=classifier_topic,
-            )
-            decision = resolve_classifier_decision(
-                decision,
-                result,
-                safe_message,
-                recent_turns=classifier_turns,
-                context_summary=classifier_summary,
-                active_topic=classifier_topic,
-                language_preference=effective_language,
-            )
-        except GeminiDailyCallLimitExceeded as exc:
-            _audit_chat_route(decision)
-            add_decision("chat_classifier_quota_rejected")
+    _audit_chat_route(turn.decision)
+    _audit_chat_handler(turn.decision, request.state.request_id)
+    _audit_chat_outcome(turn.decision.outcome.value)
+    headers = None if daily_spent else {"Retry-After": str(retry_after)}
+    if daily_spent:
+        add_decision("chat_daily_message_limit")
+    raise HTTPException(429, turn.decision.fixed_reply, headers=headers)
+
+
+async def _reroute_with_saved_history(turn: ChatTurn, db: Session, user: User | None) -> None:
+    """Some Saved Chat messages can only be routed knowing what came before."""
+    body = turn.body
+    if turn.conversation is not None or body.mode != "account" or user is None or not body.conversation_id:
+        return
+    reason = turn.decision.reason_code
+    if not (
+        turn.decision.outcome == ChatOutcome.CLASSIFY
+        or (reason == ChatReasonCode.OUT_OF_SCOPE_FACTUAL_QA and is_reply_correction_candidate(turn.safe_message))
+        or (reason == ChatReasonCode.REPLY_FEEDBACK and is_misunderstanding_feedback(turn.safe_message))
+    ):
+        return
+    turn.conversation, history = await _owned_chat_routing_history(
+        db, user, body.conversation_id, turn.redis_saved_chat, limit=QUICK_CHAT_CONTEXT_MAX_TURNS,
+    )
+    turn.recent_turns = [
+        {"role": row.role, "content": sanitize_text(row.content).value}
+        for row in reversed(history)
+    ]
+    turn.effective_language = resolve_language_preference(
+        turn.safe_message, turn.recent_turns, turn.language_state,
+    )
+    _route_turn(turn, authenticated=True)
+    if turn.decision.reason_code == ChatReasonCode.OUT_OF_SCOPE_EXTERNAL_TASK:
+        add_source("conversation", turn.conversation.id)
+        for row in history:
+            add_source("message", row.id)
+
+
+async def _classify_turn(turn: ChatTurn, request: Request) -> None:
+    """Ask the model for an intent. It can raise concern, never lower it."""
+    started = time.monotonic()
+    quick = turn.body.mode == "quick"
+    context = {
+        "recent_turns": turn.recent_turns,
+        "context_summary": turn.context_summary if quick else "",
+        "active_topic": turn.active_topic if quick else "",
+    }
+    try:
+        result = await classify_ambiguous_request(turn.safe_message, **context)
+        turn.decision = resolve_classifier_decision(
+            turn.decision, result, turn.safe_message,
+            language_preference=turn.effective_language, **context,
+        )
+    except GeminiDailyCallLimitExceeded as exc:
+        _audit_chat_route(turn.decision)
+        add_decision("chat_classifier_quota_rejected")
+        if not has_risk_hint(turn.safe_message):
             _audit_chat_outcome("provider_daily_limit")
             raise HTTPException(503, GEMINI_DAILY_LIMIT_RESPONSE) from exc
-        except GeminiSafetyStop as exc:
-            add_decision(f"gemini_classifier_safety_{exc.reason_code}")
-            decision = ChatDecision(
-                decision.selected_agent, decision.intent, ChatReasonCode.PROVIDER_SAFETY_STOP,
-                ChatOutcome.PROVIDER_SAFETY_STOP, False, provider_safety_reply(safe_message, effective_language),
+        turn.decision = safety_check_decision(turn.decision)
+    except GeminiSafetyStop as exc:
+        add_decision(f"gemini_classifier_safety_{exc.reason_code}")
+        turn.decision = ChatDecision(
+            turn.decision.selected_agent, turn.decision.intent, ChatReasonCode.PROVIDER_SAFETY_STOP,
+            ChatOutcome.PROVIDER_SAFETY_STOP, False,
+            provider_safety_reply(turn.safe_message, turn.effective_language),
+        )
+    except (httpx.HTTPError, RuntimeError) as exc:
+        # The provider itself failed. Say so, unless the message hints at risk.
+        _audit_chat_route(turn.decision)
+        add_decision("chat_classifier_provider_error")
+        logger.warning(
+            "chat_classifier_provider_error request_id=%s error_type=%s",
+            request.state.request_id, type(exc).__name__,
+        )
+        if not has_risk_hint(turn.safe_message):
+            error = _provider_error(exc)
+            _audit_chat_outcome(
+                "provider_quota_exhausted" if error.detail == GEMINI_QUOTA_RESPONSE
+                else f"classification_http_{error.status_code}"
             )
-        except Exception as exc:
-            logger.warning(
-                "chat_classifier_fallback request_id=%s error_type=%s",
-                request.state.request_id,
-                type(exc).__name__,
-            )
-            decision = classifier_failure_decision(
-                safe_message,
-                language_preference=effective_language,
-            )
-        finally:
-            record_stage_timing(
-                "classification",
-                max(0, int((time.monotonic() - classification_started) * 1000)),
-            )
-    _audit_chat_route(decision)
-    _audit_chat_handler(decision, request.state.request_id)
-    if self_harm:
-        if self_harm_signal == SelfHarmSignal.URGENT:
-            safety_reason = "urgent_self_harm"
-        elif self_harm_signal == SelfHarmSignal.CLEAR:
-            safety_reason = "explicit_self_harm"
+            raise error from exc
+        turn.decision = safety_check_decision(turn.decision)
+    except Exception as exc:
+        logger.warning(
+            "chat_classifier_fallback request_id=%s error_type=%s",
+            request.state.request_id,
+            type(exc).__name__,
+        )
+        turn.decision = classifier_failure_decision(
+            turn.safe_message, language_preference=turn.effective_language,
+        )
+    finally:
+        record_stage_timing("classification", _elapsed_ms(started))
+    if turn.decision.outcome in {ChatOutcome.CLARIFY, ChatOutcome.FIXED_DECLINE} and has_risk_hint(turn.safe_message):
+        turn.decision = safety_check_decision(turn.decision)
+    if turn.decision.reason_code == ChatReasonCode.SELF_HARM_SAFETY_CHECK:
+        turn.safety_check = turn.risk = True
+
+
+def _audit_safety_reason(turn: ChatTurn) -> None:
+    if turn.self_harm:
+        if turn.signal == SelfHarmSignal.URGENT:
+            reason = "urgent_self_harm"
+        elif turn.signal == SelfHarmSignal.CLEAR:
+            reason = "explicit_self_harm"
         else:
-            safety_reason = "affirmed_self_harm"
-        add_decision(f"chat_safety_reason_{safety_reason}")
-    elif safety_check:
+            reason = "affirmed_self_harm"
+        add_decision(f"chat_safety_reason_{reason}")
+    elif turn.safety_check:
         add_decision("chat_safety_reason_uncertain_self_harm")
-    fixed_reply = decision.outcome in {
-        ChatOutcome.FIXED_GREETING, ChatOutcome.FIXED_STOP, ChatOutcome.FIXED_CONTINUITY,
-        ChatOutcome.FIXED_PREFERENCE,
+
+
+_ROUTER_REPLY_OUTCOMES = {
+    ChatOutcome.FIXED_DECLINE,
+    ChatOutcome.FIXED_ALLOWED_PART,
+    ChatOutcome.CLARIFY,
+    ChatOutcome.FIXED_PLANNING,
+    ChatOutcome.FIXED_INFO,
+    ChatOutcome.SAVED_CHAT_GUIDANCE,
+    ChatOutcome.PROVIDER_SAFETY_STOP,
+}
+_SHORT_FIXED_OUTCOMES = {
+    ChatOutcome.FIXED_GREETING, ChatOutcome.FIXED_STOP, ChatOutcome.FIXED_CONTINUITY,
+    ChatOutcome.FIXED_PREFERENCE, ChatOutcome.FIXED_ACKNOWLEDGMENT,
+}
+
+
+def _crisis_outcome(turn: ChatTurn) -> str:
+    return "harm_to_others_response" if turn.harm_to_others else turn.decision.reason_code.value
+
+
+def _router_response(turn: ChatTurn) -> dict:
+    """A decline or clarification written by the router; nothing is generated or saved."""
+    _audit_chat_outcome(turn.decision.outcome.value)
+    return {
+        "reply": turn.decision.fixed_reply or OUT_OF_SCOPE_RESPONSE,
+        "reply_language_state": turn.language_state if turn.risk else turn.ongoing_language,
+        "safety_notice": False,
+        "conversation_id": turn.body.conversation_id if turn.body.mode == "account" else None,
+        "memory_suggestions": [],
     }
+
+
+async def _quick_chat_response(turn: ChatTurn) -> dict:
+    decision = turn.decision
+    crisis = decision.outcome == ChatOutcome.CRISIS_RESPONSE
+    fixed = decision.outcome in _SHORT_FIXED_OUTCOMES
     provider_stopped = False
-    crisis_outcome = "harm_to_others_response" if harm_to_others else decision.reason_code.value
-    if decision.outcome in {
-        ChatOutcome.FIXED_DECLINE,
-        ChatOutcome.FIXED_ALLOWED_PART,
-        ChatOutcome.CLARIFY,
-        ChatOutcome.FIXED_PLANNING,
-        ChatOutcome.FIXED_INFO,
-        ChatOutcome.SAVED_CHAT_GUIDANCE,
-        ChatOutcome.PROVIDER_SAFETY_STOP,
-    }:
+    if crisis:
+        reply = _chat_safety_reply(decision, turn.safe_message, turn.effective_language, urgent=turn.urgent)
+    elif fixed:
+        reply = decision.fixed_reply
+    else:
+        reply, provider_stopped = await _generate_chat_reply(
+            turn.quick_history + [{"role": "user", "content": turn.safe_message}],
+            reply_feedback=decision.intent == ChatIntent.REPLY_FEEDBACK,
+            language_preference=turn.effective_language,
+            quick_context_summary=turn.context_summary,
+            quick_active_topic=turn.active_topic,
+            quick_recall_excerpts=turn.recall_excerpts,
+        )
+    if not turn.risk:
+        reply = _validate_chat_reply(reply)
+    if crisis:
+        _audit_chat_outcome(_crisis_outcome(turn))
+    elif fixed:
         _audit_chat_outcome(decision.outcome.value)
-        return {
-            "reply": decision.fixed_reply or OUT_OF_SCOPE_RESPONSE,
-            "reply_language_state": language_state if risk else ongoing_language,
-            "safety_notice": False,
-            "conversation_id": body.conversation_id if body.mode == "account" else None,
-            "memory_suggestions": [],
-        }
-    if decision.selected_agent == ChatAgent.QUICK_CHAT:
-        if decision.outcome == ChatOutcome.CRISIS_RESPONSE:
-            reply = _chat_safety_reply(decision, safe_message, effective_language, urgent=urgent_self_harm)
-        elif fixed_reply:
-            reply = decision.fixed_reply
-        else:
-            quick_messages = quick_history + [{"role": "user", "content": safe_message}]
-            reply, provider_stopped = await _generate_chat_reply(
-                quick_messages,
-                reply_feedback=decision.intent == ChatIntent.REPLY_FEEDBACK,
-                language_preference=effective_language,
-                quick_context_summary=safe_context_summary,
-                quick_active_topic=safe_active_topic,
-                quick_recall_excerpts=safe_recall_excerpts,
-            )
-        if not risk:
-            reply = _validate_chat_reply(reply)
-        if decision.outcome == ChatOutcome.CRISIS_RESPONSE:
-            _audit_chat_outcome(crisis_outcome)
-        elif fixed_reply:
-            _audit_chat_outcome(decision.outcome.value)
-        elif provider_stopped:
-            _audit_chat_outcome("provider_safety_stop")
-        else:
-            _audit_chat_outcome("reply_returned")
-        return {"reply": reply, "safety_notice": safety_notice, "conversation_id": None, "memory_suggestions": [],
-                "reply_language_state": language_state if risk else ongoing_language}
-    if user is None: raise HTTPException(401, "Firebase sign-in required")
-    if not body.conversation_id: raise HTTPException(400, "Create or select a conversation before sending a message.")
-    if not redis_saved_chat and account_scope_conversation is None:
-        lock_active_user(db, user.id)
-    c = account_scope_conversation or _owned(db, user, body.conversation_id)
+    else:
+        _audit_chat_outcome("provider_safety_stop" if provider_stopped else "reply_returned")
+    return {"reply": reply, "safety_notice": turn.safety_notice, "conversation_id": None, "memory_suggestions": [],
+            "reply_language_state": turn.language_state if turn.risk else turn.ongoing_language}
+
+
+@dataclass
+class SavedTurn:
+    """State for answering and saving one Saved Chat message."""
+    conversation: Conversation
+    request_id: str
+    crisis_replay: str | None
+    history: list = field(default_factory=list)
+    messages: list[dict] = field(default_factory=list)
+    memories: list = field(default_factory=list)
+    past_excerpts: list = field(default_factory=list)
+    followup: Memory | None = None
+    memory_enabled: bool = False
+    learn_from_turn: bool = False
+    conversation_recall: bool = False
+    fixed: bool = False
+    missing_context: bool = False
+    language_state: str | None = None
+    language: str | None = None
+    ongoing_language: str | None = None
+    reply: str = ""
+    provider_stopped: bool = False
+    first_exchange: bool = False
+    generate_title: bool = False
+    queued: dict | None = None
+    attempted_extractions: set[str] = field(default_factory=set)
+    suggestions: list[dict] = field(default_factory=list)
+    saved_memories: int = 0
+    extraction_retry_pending: bool = False
+
+
+async def _open_saved_conversation(turn: ChatTurn, db: Session, user: User, request: Request) -> tuple[SavedTurn | None, dict | None]:
+    """Check ownership and return an earlier answer if this request was already handled."""
+    body = turn.body
+    if not body.conversation_id:
+        raise HTTPException(400, "Create or select a conversation before sending a message.")
+    if not turn.redis_saved_chat and turn.conversation is None:
+        await run_in_threadpool(lock_active_user, db, user.id)
+    c = turn.conversation or _owned(db, user, body.conversation_id)
     rid = body.request_id or request.state.request_id
     if rid.endswith(":assistant"):
         raise HTTPException(422, "That request ID uses a reserved suffix.")
     add_source("conversation", c.id)
     crisis_replay = None
-    if self_harm:
-        replay_language = resolve_language_preference(safe_message, safety_turns, language_state)
-        crisis_replay = _chat_safety_reply(decision, safe_message, replay_language, urgent=urgent_self_harm)
+    if turn.self_harm:
+        replay_language = resolve_language_preference(turn.safe_message, turn.recent_turns, turn.language_state)
+        crisis_replay = _chat_safety_reply(turn.decision, turn.safe_message, replay_language, urgent=turn.urgent)
+    saved = SavedTurn(conversation=c, request_id=rid, crisis_replay=crisis_replay)
     prior = saved_chat.saved_message(db, c.id, rid)
     if prior:
-        saved = saved_chat.saved_message(db, c.id, f"{rid}:assistant")
-        if saved:
+        answer = saved_chat.saved_message(db, c.id, f"{rid}:assistant")
+        if answer:
             db.commit()
-            return _saved_chat_replay(c, saved.content, user_message=prior.content, crisis_reply=crisis_replay)
-    if redis_saved_chat:
+            return saved, _saved_chat_replay(c, answer.content, user_message=prior.content, crisis_reply=crisis_replay)
+    if turn.redis_saved_chat:
         try:
             pending = await run_in_threadpool(saved_chat.pending_exchange, saved_chat.client(), user.id, c.id, rid)
             if pending:
                 db.commit()
-                return _replay_pending(c, pending, crisis_reply=crisis_replay)
+                return saved, _replay_pending(c, pending, crisis_reply=crisis_replay)
         except RedisError:
             pass
-    history_started = time.monotonic()
-    if redis_saved_chat:
+    return saved, None
+
+
+def _record_extraction(saved: SavedTurn, suggestions: list[dict], outcomes: dict) -> None:
+    saved.suggestions.extend(suggestions)
+    saved.saved_memories += outcomes.get("saved", 0)
+    saved.extraction_retry_pending = saved.extraction_retry_pending or bool(
+        outcomes.get("provider_failure") or outcomes.get("invalid_output") or outcomes.get("storage_failure")
+    )
+
+
+async def _gather_saved_context(turn: ChatTurn, saved: SavedTurn, db: Session, user: User) -> None:
+    """Load history and whatever saved context consent and routing allow."""
+    decision, c = turn.decision, saved.conversation
+    started = time.monotonic()
+    if turn.redis_saved_chat:
         history = await run_in_threadpool(_saved_chat_history, db, c, True)
-        db.commit()
     else:
         history = _saved_chat_history(db, c, False)
-    record_stage_timing(
-        "conversation_history",
-        max(0, int((time.monotonic() - history_started) * 1000)),
-    )
-    first_exchange = not history and c.title == DEFAULT_CONVERSATION_TITLE
-    memory_enabled = _memory_enabled(db, user) if decision.requires_saved_context else False
-    conversation_recall = decision.intent == ChatIntent.CONVERSATION_RECALL
-    learn_from_turn = memory_enabled and not risk and not conversation_recall
-    memory_suggestions = []
-    memory_outcomes = {"saved": 0}
-    extraction_retry_pending = False
-    attempted_extractions: set[str] = set()
-    if learn_from_turn and not redis_saved_chat:
+    db.commit()  # No row lock may be held while waiting on the provider.
+    record_stage_timing("conversation_history", _elapsed_ms(started))
+    saved.history = history
+    saved.first_exchange = not history and c.title == DEFAULT_CONVERSATION_TITLE
+    saved.memory_enabled = _memory_enabled(db, user) if decision.requires_saved_context else False
+    saved.conversation_recall = decision.intent == ChatIntent.CONVERSATION_RECALL
+    saved.fixed = decision.outcome in _SHORT_FIXED_OUTCOMES
+    # Someone returning with a greeting may get the one check-in that is due. Only
+    # that follow-up is read; other saved context still waits for a real turn.
+    if decision.outcome == ChatOutcome.FIXED_GREETING and not turn.risk and _memory_enabled(db, user):
+        saved.followup = followup_candidate(db, user, turn.safe_message, now=_now())
+        saved.fixed = saved.followup is None
+    # An ordinary opening turn has no prior context. Explicit recall still honors saved-memory consent.
+    recall_request = saved.conversation_recall or decision.intent == ChatIntent.SAVED_HISTORY
+    use_saved_context = saved.memory_enabled and not turn.risk and (bool(history) or recall_request)
+    saved.learn_from_turn = saved.memory_enabled and not turn.risk and not saved.conversation_recall
+    if saved.learn_from_turn and use_saved_context and not turn.redis_saved_chat:
         # Retry the oldest persisted, unprocessed user statement before retrieval,
         # so a recovered extraction can help answer this very turn.
         extraction_started = time.monotonic()
         try:
-            pending_suggestions, attempted_extractions, pending_outcomes = await process_one_pending_extraction(db, user)
-            memory_suggestions.extend(pending_suggestions)
-            memory_outcomes["saved"] += pending_outcomes.get("saved", 0)
-            extraction_retry_pending = bool(pending_outcomes.get("provider_failure") or pending_outcomes.get("invalid_output") or pending_outcomes.get("storage_failure"))
+            suggestions, saved.attempted_extractions, outcomes = await process_one_pending_extraction(db, user)
+            _record_extraction(saved, suggestions, outcomes)
         except Exception:
             db.rollback()
             logger.warning("memory_extraction outcome=retry_failure")
         finally:
-            record_stage_timing(
-                "memory_extraction_retry",
-                max(0, int((time.monotonic() - extraction_started) * 1000)),
-            )
+            record_stage_timing("memory_extraction_retry", _elapsed_ms(extraction_started))
     retrieval_started = time.monotonic()
     with telemetry.span("buddy.chat.retrieval", {
-        "buddy.outcome": "enabled" if memory_enabled and not risk else "skipped_crisis" if risk else "skipped_no_consent",
+        "buddy.outcome": "enabled" if use_saved_context else "skipped",
     }):
-        memories = await retrieve(db, user, safe_message) if memory_enabled and not risk else []
-        current_messages = [{"role": m.role, "content": sanitize_text(m.content).value} for m in reversed(history)] + [{"role": "user", "content": safe_message}]
+        memories = await retrieve(db, user, turn.safe_message) if use_saved_context else []
+        saved.messages = [
+            {"role": m.role, "content": sanitize_text(m.content).value} for m in reversed(history)
+        ] + [{"role": "user", "content": turn.safe_message}]
         for row in history:
             add_source("message", row.id)
         for memory in memories:
             add_source("memory", memory.id)
-        search_context = safe_message if conversation_recall else " ".join(
-            m["content"] for m in current_messages[-8:] if m["role"] == "user"
+        search_context = turn.safe_message if saved.conversation_recall else " ".join(
+            m["content"] for m in saved.messages[-8:] if m["role"] == "user"
         )
-        past_excerpts = past_chat_retrieve(db, user, c.id, search_context, memories) if memory_enabled and not risk else []
-        if memory_enabled and not risk:
+        saved.past_excerpts = past_chat_retrieve(db, user, c.id, search_context, memories) if use_saved_context else []
+        if use_saved_context:
             metrics.record_retrieval("saved_memory", memories)
-            metrics.record_retrieval("past_chat", past_excerpts)
-        followup = followup_candidate(db, user, safe_message, now=_now()) if learn_from_turn else None
-        if followup and all(m.id != followup.id for m in memories): memories = [followup, *memories[:4]]
-    if risk:
+            metrics.record_retrieval("past_chat", saved.past_excerpts)
+        followup = saved.followup
+        if followup and all(m.id != followup.id for m in memories):
+            memories = [followup, *memories[:4]]
+        saved.memories = memories
+    if turn.risk:
         record_stage_timing("memory_retrieval", "skipped_crisis")
-    elif not memory_enabled:
-        record_stage_timing("memory_retrieval", "skipped_no_consent")
+    elif not use_saved_context:
+        record_stage_timing("memory_retrieval", "skipped_new_chat" if saved.memory_enabled else "skipped_no_consent")
     else:
-        record_stage_timing(
-            "memory_retrieval",
-            max(0, int((time.monotonic() - retrieval_started) * 1000)),
-        )
-    missing_recall_context = conversation_recall and not any(row.role == "user" for row in history)
-    missing_followup_context = (
-        (missing_recall_context or (decision.intent == ChatIntent.VAGUE_FOLLOW_UP and not history))
-        and not memories
-        and not past_excerpts
-        and followup is None
+        record_stage_timing("memory_retrieval", _elapsed_ms(retrieval_started))
+    missing_recall = saved.conversation_recall and not any(row.role == "user" for row in history)
+    saved.missing_context = (
+        (missing_recall or (decision.intent == ChatIntent.VAGUE_FOLLOW_UP and not history))
+        and not saved.memories
+        and not saved.past_excerpts
+        and saved.followup is None
     )
-    saved_turns = current_messages[:-1]
-    saved_state = language_state or ongoing_reply_language("", saved_turns)
-    if saved_state is None and not risk and len(history) == saved_chat.CONTEXT_MESSAGES:
-        pending_language_rows = []
-        if redis_saved_chat:
+
+
+async def _resolve_saved_language(turn: ChatTurn, saved: SavedTurn, db: Session, user: User) -> None:
+    earlier_turns = saved.messages[:-1]
+    state = turn.language_state or ongoing_reply_language("", earlier_turns)
+    if state is None and not turn.risk and len(saved.history) == saved_chat.CONTEXT_MESSAGES:
+        pending_rows = []
+        if turn.redis_saved_chat:
             try:
-                pending_language_rows = await run_in_threadpool(
-                    saved_chat.pending_messages, saved_chat.client(), user.id, c.id,
+                pending_rows = await run_in_threadpool(
+                    saved_chat.pending_messages, saved_chat.client(), user.id, saved.conversation.id,
                 )
             except RedisError:
                 pass
-        saved_state = _saved_reply_language_before(db, c.id, history[-1].created_at, pending_language_rows)
-    saved_language = resolve_language_preference(safe_message, saved_turns, saved_state)
-    ongoing_language = ongoing_reply_language(safe_message, saved_turns, saved_state)
-    if risk:
-        reply = _chat_safety_reply(decision, safe_message, saved_language, urgent=urgent_self_harm)
-        add_decision(crisis_outcome)
-    elif fixed_reply:
-        if decision.outcome == ChatOutcome.FIXED_STOP:
-            reply = stop_reply(safe_message, saved_language)
-        elif decision.outcome == ChatOutcome.FIXED_CONTINUITY:
-            reply = engagement_reply(safe_message, saved_language)
-        elif decision.outcome == ChatOutcome.FIXED_PREFERENCE:
-            reply = language_acknowledgment(language_directive(safe_message), saved_language)
-        else:
-            reply = greeting_reply(saved_language)
-    elif missing_followup_context:
+        state = _saved_reply_language_before(db, saved.conversation.id, saved.history[-1].created_at, pending_rows)
+    saved.language_state = state
+    saved.language = resolve_language_preference(turn.safe_message, earlier_turns, state)
+    saved.ongoing_language = ongoing_reply_language(turn.safe_message, earlier_turns, state)
+
+
+def _fixed_saved_reply(turn: ChatTurn, language: str | None) -> str:
+    outcome, message = turn.decision.outcome, turn.safe_message
+    if outcome == ChatOutcome.FIXED_STOP:
+        return stop_reply(message, language)
+    if outcome == ChatOutcome.FIXED_CONTINUITY:
+        return engagement_reply(message, language)
+    if outcome == ChatOutcome.FIXED_ACKNOWLEDGMENT:
+        return acknowledgment_reply(message, language)
+    if outcome == ChatOutcome.FIXED_PREFERENCE:
+        return language_acknowledgment(language_directive(message), language)
+    return greeting_reply(language)
+
+
+async def _write_saved_reply(turn: ChatTurn, saved: SavedTurn, user: User) -> None:
+    if turn.risk:
+        reply = _chat_safety_reply(turn.decision, turn.safe_message, saved.language, urgent=turn.urgent)
+        add_decision(_crisis_outcome(turn))
+    elif saved.fixed:
+        reply = _fixed_saved_reply(turn, saved.language)
+    elif saved.missing_context:
         reply = (
-            missing_recall_reply(safe_message, saved_language) if conversation_recall
-            else fixed_clarification_reply(safe_message, saved_language)
+            missing_recall_reply(turn.safe_message, saved.language) if saved.conversation_recall
+            else fixed_clarification_reply(turn.safe_message, saved.language)
         )
         add_decision("clarification_without_context")
     else:
         add_decision("generated_reply")
-        reply, provider_stopped = await _generate_chat_reply(
-            current_messages, memories, past_excerpts=past_excerpts,
-            followup=followup, display_name=user.display_name,
-            reply_feedback=decision.intent == ChatIntent.REPLY_FEEDBACK, language_preference=saved_language,
+        reply, saved.provider_stopped = await _generate_chat_reply(
+            saved.messages, saved.memories, past_excerpts=saved.past_excerpts,
+            followup=saved.followup, display_name=user.display_name,
+            reply_feedback=turn.decision.intent == ChatIntent.REPLY_FEEDBACK,
+            language_preference=saved.language,
         )
-    if not risk:
-        reply = _validate_chat_reply(reply)
-    persistence_started = time.monotonic()
-    queued = None
+    saved.reply = reply if turn.risk else _validate_chat_reply(reply)
+
+
+async def _persist_saved_exchange(turn: ChatTurn, saved: SavedTurn, db: Session, user: User, request: Request) -> dict | None:
+    """Save the exchange under the user lock. Returns a replay if another request got there first."""
+    started = time.monotonic()
+    rid, c, followup = saved.request_id, saved.conversation, saved.followup
     try:
         context = None
-        if redis_saved_chat:
-            await run_in_threadpool(lock_active_user, db, user.id)
-            c = _owned(db, user, body.conversation_id, refresh=True)
-            saved = saved_chat.saved_message(db, c.id, f"{rid}:assistant")
-            if saved:
-                db.commit()
-                return _saved_chat_replay(c, saved.content, crisis_reply=crisis_replay)
-            prior = saved_chat.saved_message(db, c.id, rid)
+        # Take the lock only now, for the write. Another request may have saved
+        # this exchange, or the account may have changed, while we were generating.
+        await run_in_threadpool(lock_active_user, db, user.id)
+        c = saved.conversation = _owned(db, user, turn.body.conversation_id, refresh=True)
+        answer = saved_chat.saved_message(db, c.id, f"{rid}:assistant")
+        if answer:
+            db.commit()
+            return _saved_chat_replay(c, answer.content, crisis_reply=saved.crisis_replay)
+        prior = saved_chat.saved_message(db, c.id, rid)
+        if not turn.redis_saved_chat:
+            history = saved_chat.recent(db, c.id)
+        else:
             try:
                 redis = saved_chat.client()
                 pending = await run_in_threadpool(saved_chat.pending_exchange, redis, user.id, c.id, rid)
                 if pending:
                     db.commit()
-                    return _replay_pending(c, pending, crisis_reply=crisis_replay)
+                    return _replay_pending(c, pending, crisis_reply=saved.crisis_replay)
                 context = await run_in_threadpool(saved_chat.load_context, redis, db, c, seed=True)
                 history = context.rows
             except RedisError:
                 logger.warning("saved_chat_enqueue outcome=postgres_fallback")
                 history = saved_chat.recent(db, c.id)
-            first_exchange = not history and c.title == DEFAULT_CONVERSATION_TITLE
+        saved.first_exchange = not history and c.title == DEFAULT_CONVERSATION_TITLE
+        asked = followup if followup and not saved.provider_stopped else None
+        saved.generate_title = not (
+            turn.risk or saved.missing_context or saved.fixed or saved.provider_stopped or followup
+        )
         exchange = saved_chat.build_exchange(
-            c, rid, safe_message, reply, history, risk=risk, provider_stopped=provider_stopped,
-            safety_notice=safety_notice,
-            followup_id=followup.id if followup and not provider_stopped else None,
-            followup_at=_now() if followup and not provider_stopped else None,
-            first_exchange=first_exchange,
-            generate_title=not (risk or missing_followup_context or fixed_reply or provider_stopped),
-            extract=learn_from_turn and not (missing_followup_context or provider_stopped),
+            c, rid, turn.safe_message, saved.reply, history, risk=turn.risk,
+            provider_stopped=saved.provider_stopped,
+            safety_notice=turn.safety_notice,
+            followup_id=asked.id if asked else None,
+            followup_at=_now() if asked else None,
+            first_exchange=saved.first_exchange,
+            generate_title=saved.generate_title,
+            extract=saved.learn_from_turn and not (saved.missing_context or saved.provider_stopped),
             audit_request_id=request.state.request_id,
         )
-        if response_language_state := (saved_state if risk else ongoing_language):
-            exchange["reply_language_state"] = response_language_state
+        if language_state := (saved.language_state if turn.risk else saved.ongoing_language):
+            exchange["reply_language_state"] = language_state
         if context is not None:
             telemetry.queued_correlation(exchange, request.state.audit_id, request.state.telemetry_request_id)
             try:
-                queued = await run_in_threadpool(saved_chat.enqueue, redis, c, rid, context, exchange)
+                saved.queued = await run_in_threadpool(saved_chat.enqueue, redis, c, rid, context, exchange)
             except RedisError:
                 # The server may have executed the write before the connection
                 # failed. Resolve by request ID before choosing a response.
                 try:
-                    queued = await run_in_threadpool(saved_chat.resolve_enqueue, redis, c, rid, context)
+                    saved.queued = await run_in_threadpool(saved_chat.resolve_enqueue, redis, c, rid, context)
                 except RedisError:
                     raise _saved_chat_save_error() from None
-        if queued is not None:
+        if saved.queued is not None:
             db.commit()  # Release the deletion lock before returning the Redis acceptance.
-            if queued != exchange:
-                return _replay_pending(c, queued, crisis_reply=crisis_replay)
-            add_source("message", queued["messages"][0]["id"])
+            if saved.queued != exchange:
+                return _replay_pending(c, saved.queued, crisis_reply=saved.crisis_replay)
+            add_source("message", saved.queued["messages"][0]["id"])
         else:
             user_message, assistant = saved_chat.persist_exchange(db, c, exchange, prior)
             add_source("message", user_message.id if user_message else None)
-            reply = assistant.content
+            saved.reply = assistant.content
+        return None
     except IntegrityError:
         db.rollback()
-        saved = saved_chat.saved_message(db, c.id, f"{rid}:assistant")
-        if saved:
-            return _saved_chat_replay(c, saved.content, crisis_reply=crisis_replay)
+        answer = saved_chat.saved_message(db, c.id, f"{rid}:assistant")
+        if answer:
+            return _saved_chat_replay(c, answer.content, crisis_reply=saved.crisis_replay)
         raise HTTPException(409, "Message request conflicted; retry with the same request ID.") from None
     except SQLAlchemyError:
         db.rollback()
         raise _saved_chat_save_error() from None
     finally:
-        record_stage_timing(
-            "chat_persistence",
-            max(0, int((time.monotonic() - persistence_started) * 1000)),
-        )
-    if first_exchange and queued is None:
+        record_stage_timing("chat_persistence", _elapsed_ms(started))
+
+
+async def _follow_up_after_save(turn: ChatTurn, saved: SavedTurn, db: Session, user: User, background_tasks: BackgroundTasks) -> None:
+    """Title and memory work. With Redis, the worker does this after it commits."""
+    if saved.first_exchange and saved.queued is None:
         background_tasks.add_task(
             _finish_conversation_title,
             user.id,
-            c.id,
-            safe_message,
-            exchange["generate_title"],
+            saved.conversation.id,
+            turn.safe_message,
+            saved.generate_title,
         )
-    if learn_from_turn and not (missing_followup_context or provider_stopped) and queued is None:
-        extraction_started = time.monotonic()
+    if saved.learn_from_turn and not (saved.missing_context or saved.provider_stopped) and saved.queued is None:
+        started = time.monotonic()
         try:
-            pending_suggestions, _, pending_outcomes = await process_one_pending_extraction(db, user, exclude_message_ids=attempted_extractions)
-            memory_suggestions.extend(pending_suggestions)
-            memory_outcomes["saved"] += pending_outcomes.get("saved", 0)
-            extraction_retry_pending = extraction_retry_pending or bool(pending_outcomes.get("provider_failure") or pending_outcomes.get("invalid_output") or pending_outcomes.get("storage_failure"))
+            suggestions, _, outcomes = await process_one_pending_extraction(
+                db, user, exclude_message_ids=saved.attempted_extractions,
+            )
+            _record_extraction(saved, suggestions, outcomes)
         except Exception:
             # Extraction is best effort; never undo a successfully saved chat reply.
             db.rollback()
             logger.warning("memory_extraction outcome=post_chat_failure")
         finally:
-            record_stage_timing(
-                "memory_extraction_post",
-                max(0, int((time.monotonic() - extraction_started) * 1000)),
-            )
-    elif missing_followup_context:
+            record_stage_timing("memory_extraction_post", _elapsed_ms(started))
+    elif saved.missing_context:
         record_stage_timing("memory_extraction_post", "skipped_clarification")
-    memory_notice = "A detail was saved to What Buddy remembers." if memory_outcomes["saved"] else None
-    if risk:
+
+
+def _saved_chat_result(turn: ChatTurn, saved: SavedTurn) -> dict:
+    memory_notice = "A detail was saved to What Buddy remembers." if saved.saved_memories else None
+    if turn.risk:
         memory_notice = None
-    elif not memory_enabled:
+    elif not saved.memory_enabled:
         memory_notice = "Memory is disabled."
-    elif not memory_notice and extraction_retry_pending:
+    elif not memory_notice and saved.extraction_retry_pending:
         memory_notice = "Buddy could not finish learning a detail yet. It will retry during a later chat."
-    _audit_chat_outcome(
-        crisis_outcome
-        if risk
-        else "provider_safety_stop"
-        if provider_stopped
-        else "clarification_returned"
-        if missing_followup_context
-        else decision.outcome.value
-        if fixed_reply
-        else "reply_returned"
-    )
+    if turn.risk:
+        outcome = _crisis_outcome(turn)
+    elif saved.provider_stopped:
+        outcome = "provider_safety_stop"
+    elif saved.missing_context:
+        outcome = "clarification_returned"
+    else:
+        outcome = turn.decision.outcome.value if saved.fixed else "reply_returned"
+    _audit_chat_outcome(outcome)
+    c = saved.conversation
     conversation = _conv(c)
-    if queued is not None:
-        updated_at = datetime.fromisoformat(queued["messages"][-1]["created_at"])
+    if saved.queued is not None:
+        updated_at = datetime.fromisoformat(saved.queued["messages"][-1]["created_at"])
         conversation["updated_at"] = _strdate(max(c.updated_at, updated_at))
-    return {"reply": reply, "safety_notice": safety_notice, "conversation_id": str(c.id), "conversation": conversation, "memory_suggestions": memory_suggestions, "memory_notice": memory_notice,
-            "reply_language_state": saved_state if risk else ongoing_language}
+    return {"reply": saved.reply, "safety_notice": turn.safety_notice, "conversation_id": str(c.id),
+            "conversation": conversation, "memory_suggestions": saved.suggestions, "memory_notice": memory_notice,
+            "reply_language_state": saved.language_state if turn.risk else saved.ongoing_language}
+
+
+async def _saved_chat_response(turn: ChatTurn, db: Session, user: User, request: Request, background_tasks: BackgroundTasks) -> dict:
+    saved, replay = await _open_saved_conversation(turn, db, user, request)
+    if replay is not None:
+        return replay
+    await _gather_saved_context(turn, saved, db, user)
+    await _resolve_saved_language(turn, saved, db, user)
+    # Retrieval may have expired memories. Save that (off the event loop, since it
+    # can wait on the user row) and release the connection before generating.
+    await run_in_threadpool(db.commit)
+    await _write_saved_reply(turn, saved, user)
+    replay = await _persist_saved_exchange(turn, saved, db, user, request)
+    if replay is not None:
+        return replay
+    await _follow_up_after_save(turn, saved, db, user, background_tasks)
+    return _saved_chat_result(turn, saved)
+
+
+_STREAM_MEDIA_TYPE = "application/x-ndjson"
+
+
+def _event(kind: str, **fields) -> str:
+    return json.dumps({"type": kind, **fields}, ensure_ascii=False, default=str) + "\n"
+
+
+async def _stream_chat(answer, request: Request):
+    """Run the normal pipeline, forwarding screened sentences if the model produces any.
+
+    A reply that needs no model (crisis, fixed text, limits, errors) is returned
+    as an ordinary response, so status codes and headers are unchanged.
+    """
+    pieces: asyncio.Queue[str] = asyncio.Queue()
+    active_reply_stream.set(ScreenedStream(pieces.put_nowait))
+    work = asyncio.create_task(answer)
+    next_piece = asyncio.create_task(pieces.get())
+    done, _ = await asyncio.wait({work, next_piece}, return_when=asyncio.FIRST_COMPLETED)
+    if next_piece not in done:
+        next_piece.cancel()
+        return await work
+    request.state.chat_streaming = True
+    audit_context = request.state.chat_audit
+
+    async def events():
+        waiting = next_piece
+        try:
+            while True:
+                if waiting.done():
+                    yield _event("delta", text=waiting.result())
+                    waiting = asyncio.create_task(pieces.get())
+                elif work.done():
+                    break
+                else:
+                    await asyncio.wait({work, waiting}, return_when=asyncio.FIRST_COMPLETED)
+            try:
+                yield _event("final", body=work.result())
+            except HTTPException as exc:
+                yield _event("error", status=exc.status_code, detail=exc.detail)
+            except Exception as exc:
+                logger.warning("chat_stream outcome=failed error_type=%s", type(exc).__name__)
+                yield _event("error", status=500, detail="Buddy could not finish that reply. Please try again.")
+        finally:
+            waiting.cancel()
+            # Even if the browser disconnects, let the exchange finish saving
+            # before the request's database session is closed.
+            with anyio.CancelScope(shield=True):
+                await asyncio.wait({work})
+            metrics.record_chat(
+                getattr(request.state, "chat_mode", None), audit_context.final_outcome, 200,
+                _elapsed_ms(request.state.request_started_at), audit_context.stage_timings,
+            )
+            logger.info(
+                "chat_stream request_id=%s outcome=%s elapsed_ms=%d",
+                request.state.request_id, audit_context.final_outcome or "unavailable",
+                _elapsed_ms(request.state.request_started_at),
+            )
+
+    return StreamingResponse(
+        events(), media_type=_STREAM_MEDIA_TYPE,
+        headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
+    )
+
+
+@app.post("/chat")
+async def chat(body: ChatRequest, request: Request, background_tasks: BackgroundTasks, user: User | None = Depends(optional_chat_user), db: Session = Depends(get_db)):
+    answer = _answer_chat(body, request, background_tasks, user, db)
+    if _STREAM_MEDIA_TYPE in request.headers.get("accept", ""):
+        return await _stream_chat(answer, request)
+    return await answer
+
+
+async def _answer_chat(body: ChatRequest, request: Request, background_tasks: BackgroundTasks, user: User | None, db: Session) -> dict:
+    """Screen, assess safety, route, then answer. Safety always runs before any model call."""
+    request.state.chat_mode = body.mode
+    anonymous_caller.set(user is None)
+    telemetry.trace.get_current_span().set_attribute("buddy.mode", body.mode)
+    request_started = getattr(request.state, "request_started_at", time.monotonic())
+    turn = _screen_chat_input(body)
+    record_stage_timing("authentication_validation", _elapsed_ms(request_started))
+
+    routing_started = time.monotonic()
+    turn.redis_saved_chat = body.mode == "account" and saved_chat.enabled()
+    await _assess_safety(turn, db, user)
+    _route_turn(
+        turn,
+        authenticated=user is not None,
+        context_summary=turn.context_summary,
+        active_topic=turn.active_topic,
+        session_recall_available=bool(body.mode == "quick" and turn.recall_excerpts),
+    )
+    _require_sign_in(turn, request, routing_started)
+    await _enforce_message_rate(turn, request, user, routing_started)
+    await _reroute_with_saved_history(turn, db, user)
+    record_stage_timing("routing", _elapsed_ms(routing_started))
+    add_decision(f"chat_route_{turn.decision.reason_code.value}")
+    if turn.decision.outcome == ChatOutcome.CLASSIFY:
+        await _classify_turn(turn, request)
+    _audit_chat_route(turn.decision)
+    _audit_chat_handler(turn.decision, request.state.request_id)
+    _audit_safety_reason(turn)
+
+    if turn.decision.outcome in _ROUTER_REPLY_OUTCOMES:
+        return _router_response(turn)
+    if turn.decision.selected_agent == ChatAgent.QUICK_CHAT:
+        return await _quick_chat_response(turn)
+    if user is None:
+        raise HTTPException(401, "Firebase sign-in required")
+    return await _saved_chat_response(turn, db, user, request, background_tasks)
 
 @app.get("/memories")
 def list_memories(user: User = Depends(current_user), db: Session = Depends(get_db)):
@@ -1536,7 +1926,12 @@ async def add_memory(body: MemoryRequest, user: User = Depends(current_user), db
     if body.sensitive and not body.consent: raise HTTPException(400, "Explicit consent is required to save a sensitive memory.")
     clean_content = sanitize_text(body.content.strip())
     if clean_content.blocked: raise HTTPException(422, "Remove sensitive identifiers or credentials before saving this memory.")
-    lock_active_user(db, user.id)
+    use_vectors = vector_schema_available(db)
+    db.commit()  # Embed before locking: no row lock may be held across an await.
+    if use_vectors: await _limit_embedding_calls(user)
+    try: embedding = await embed_text(clean_content.value) if use_vectors else None
+    except Exception: embedding = None
+    await run_in_threadpool(lock_active_user, db, user.id)
     existing = None
     if body.replaces_memory_id:
         try: mid = uuid.UUID(body.replaces_memory_id)
@@ -1544,9 +1939,6 @@ async def add_memory(body: MemoryRequest, user: User = Depends(current_user), db
         existing = db.scalar(select(Memory).where(Memory.id == mid, Memory.user_id == user.id))
         if not existing: raise HTTPException(404, "Memory not found.")
     now = datetime.now(timezone.utc); expiry = now + timedelta(days=body.retention_days) if body.retention_days else None
-    use_vectors = vector_schema_available(db)
-    try: embedding = await embed_text(clean_content.value) if use_vectors else None
-    except Exception: embedding = None
     if existing:
         m = existing
         if content_fingerprint(m.content) != content_fingerprint(clean_content.value):
@@ -1566,14 +1958,16 @@ async def update_memory(memory_id: str, body: MemoryUpdateRequest, user: User = 
     if body.sensitive and not body.consent: raise HTTPException(400, "Explicit consent is required to save a sensitive memory.")
     clean_content = sanitize_text(body.content.strip())
     if clean_content.blocked: raise HTTPException(422, "Remove sensitive identifiers or credentials before saving this memory.")
-    lock_active_user(db, user.id)
     try: mid = uuid.UUID(memory_id)
     except ValueError: raise HTTPException(404, "Memory not found.")
-    m = db.scalar(select(Memory).where(Memory.id == mid, Memory.user_id == user.id))
-    if not m: raise HTTPException(404, "Memory not found.")
     use_vectors = vector_schema_available(db)
+    db.commit()  # Embed before locking: no row lock may be held across an await.
+    if use_vectors: await _limit_embedding_calls(user)
     try: embedding = await embed_text(clean_content.value) if use_vectors else None
     except Exception: embedding = None
+    await run_in_threadpool(lock_active_user, db, user.id)
+    m = db.scalar(select(Memory).where(Memory.id == mid, Memory.user_id == user.id))
+    if not m: raise HTTPException(404, "Memory not found.")
     new_content = clean_content.value
     if content_fingerprint(m.content) != content_fingerprint(new_content):
         db.add(MemoryEvent(user_id=user.id, memory_id=None, event_type="superseded", event_metadata={"content_fingerprint": content_fingerprint(m.content), "source_conversation_id": str(m.source_conversation_id) if m.source_conversation_id else None}))
@@ -1598,7 +1992,8 @@ def delete_memory(memory_id: str, user: User = Depends(current_user), db: Sessio
     m = db.scalar(select(Memory).where(Memory.id == mid, Memory.user_id == user.id))
     if m:
         db.add(MemoryEvent(user_id=user.id, memory_id=None, event_type="deleted", event_metadata={"content_fingerprint": content_fingerprint(m.content), "source_conversation_id": str(m.source_conversation_id) if m.source_conversation_id else None}))
-        db.delete(m); db.commit()
+        db.delete(m)
+    db.commit()  # Also releases the user lock when there was nothing to delete.
     return {"deleted": True}
 @app.get("/history")
 def history(user: User = Depends(current_user), db: Session = Depends(get_db)):

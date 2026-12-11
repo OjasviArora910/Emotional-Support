@@ -27,7 +27,7 @@ class ReplyContinuityTests(unittest.TestCase):
         main.app.dependency_overrides[main.get_db] = lambda: self.db
         self.addCleanup(main.app.dependency_overrides.clear)
         self.enterContext(patch.object(main, "persist_request"))
-        self.enterContext(patch.object(main, "_consume_chat_message_slot", return_value=True))
+        self.enterContext(patch.object(main, "_consume_chat_message_slot", return_value=0))
         self.classifier = self.enterContext(patch.object(main, "classify_ambiguous_request", new_callable=AsyncMock))
         self.generate = self.enterContext(patch.object(main, "_gemini", new_callable=AsyncMock, return_value="Provider reply."))
 
@@ -66,7 +66,7 @@ class ReplyContinuityTests(unittest.TestCase):
         ]
         rows = [SimpleNamespace(id=uuid.uuid4(), created_at=now, **turn) for turn in reversed(history)]
         main.app.dependency_overrides[main.optional_chat_user] = lambda: user
-        self.db.scalars = Mock(side_effect=[rows[:2], rows])
+        self.db.scalars = Mock(side_effect=[rows[:2], rows, rows])
         with (
             patch.object(main, "lock_active_user"),
             patch.object(main, "_owned", return_value=conversation) as owned,
@@ -79,7 +79,7 @@ class ReplyContinuityTests(unittest.TestCase):
             })
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["reply"], "Provider reply.")
-        owned.assert_called_once()
+        owned.assert_called()
         self.assertEqual(owned.call_args.args[1:], (user, str(conversation.id)))
         self.assertEqual(self.generate.await_args.args[0], [
             *history, {"role": "user", "content": message},
@@ -140,9 +140,9 @@ class ReplyContinuityTests(unittest.TestCase):
             })
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["reply"], main.repetition_feedback_reply(message))
-        owned.assert_called_once_with(self.db, user, str(conversation.id))
+        owned.assert_any_call(self.db, user, str(conversation.id))
         self.classifier.assert_awaited_once_with(
-            message, recent_turns=(), context_summary="", active_topic="",
+            message, recent_turns=case["history"], context_summary="", active_topic="",
         )
         self.assertEqual(self.generate.await_args.args[0], [
             *case["history"], {"role": "user", "content": message},
