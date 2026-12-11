@@ -1,4 +1,6 @@
 import asyncio
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import importlib.util
 import json
@@ -237,7 +239,7 @@ class IsolatedPostgreSQLPrivacyTests(unittest.TestCase):
             saved = db.scalar(select(AuditRequest).where(AuditRequest.request_id == "synthetic-audit-request"))
             self.assertEqual(saved.actor_user_id, owner["user_id"])
             self.assertFalse(saved.anonymous)
-            self.assertEqual(saved.decisions, ["pii_masked"])
+            self.assertIn("pii_masked", saved.decisions)
             source = db.scalar(select(AuditSource).where(AuditSource.audit_request_id == saved.id))
             self.assertEqual(source.source_id, str(owner["message_id"]))
             operation = db.scalar(select(AuditOperation).where(AuditOperation.audit_request_id == saved.id))
@@ -401,12 +403,16 @@ class IsolatedPostgreSQLPrivacyTests(unittest.TestCase):
         try:
             with patch.object(main, "persist_request", side_effect=lambda context: audit_service.persist_request(context, self.engine)), \
                  patch.object(deletion_service, "make_engine", return_value=self.engine), \
+                 patch.object(retention_service, "make_engine", return_value=self.engine), \
                  patch.object(deletion_service, "delete_firebase_identity", side_effect=fail_then_succeed), \
                  TestClient(main.app) as client:
                 receipt_value = secrets.token_urlsafe(32)
+                with patch.dict(main.app.dependency_overrides):
+                    main.app.dependency_overrides.pop(verified_firebase_claims)
+                    self.assertEqual(client.post("/account/deletion", json={"confirmation": "DELETE"}).status_code, 401)
                 stale_claims = dict(claims, auth_time=int(datetime.now(timezone.utc).timestamp()) - 600)
                 claims.update(stale_claims)
-                stale = client.post("/account/deletion", json={"confirmation": "DELETE", "receipt": receipt_value})
+                stale = client.post("/account/deletion", json={"confirmation": "DELETE"})
                 self.assertEqual(stale.status_code, 401)
                 claims.update({
                     "uid": target_uid,
@@ -415,33 +421,57 @@ class IsolatedPostgreSQLPrivacyTests(unittest.TestCase):
                     "email_verified": True,
                     "auth_time": int(datetime.now(timezone.utc).timestamp()),
                 })
-                not_confirmed = client.post("/account/deletion", json={"confirmation": "delete", "receipt": receipt_value})
+                not_confirmed = client.post("/account/deletion", json={"confirmation": "delete"})
                 self.assertEqual(not_confirmed.status_code, 422)
-                started = client.post("/account/deletion", json={"confirmation": "DELETE", "receipt": receipt_value})
+                chosen = client.post("/account/deletion", json={"confirmation": "DELETE", "receipt": receipt_value})
+                self.assertEqual(chosen.status_code, 422)
+                self.assertIn("Do not supply a deletion receipt", chosen.json()["detail"])
+                self.assertNotIn(receipt_value, chosen.text)
+                with Session(self.engine) as db:
+                    self.assertEqual(db.scalar(select(func.count()).select_from(DeletionJob)), 0)
+                with patch.object(deletion_service.secrets, "token_urlsafe", wraps=secrets.token_urlsafe) as issue_receipt:
+                    with ThreadPoolExecutor(max_workers=2) as pool:
+                        first, second = (
+                            pool.submit(client.post, "/account/deletion", json={"confirmation": "DELETE"})
+                            for _ in range(2)
+                        )
+                        submissions = sorted((first.result(), second.result()), key=lambda response: response.status_code)
+                    issue_receipt.assert_called_once_with(32)
+                started, duplicate = submissions
                 self.assertEqual(started.status_code, 202)
+                self.assertEqual(duplicate.status_code, 410)
+                self.assertNotIn("receipt", duplicate.json())
                 receipt = started.json()["receipt"]
-                self.assertEqual(receipt, receipt_value)
+                self.assertNotEqual(receipt, receipt_value)
+                self.assertRegex(receipt, r"^[A-Za-z0-9_-]{43}$")
                 self.assertNotIn(target_uid, receipt)
+                self.assertEqual(started.headers["cache-control"], "no-store")
                 self.assertEqual(started.json()["stores"]["postgres"], "pending")
                 self.assertEqual(client.get("/auth/me").status_code, 410)
                 self.assertEqual(client.post("/conversations", json={"title": "After deletion start"}).status_code, 410)
 
-                cleared = client.post("/account/deletion/browser-cleared", json={"receipt": receipt})
-                self.assertEqual(cleared.status_code, 200)
-                self.assertEqual(cleared.json()["stores"]["browser"], "complete")
-
-                first_retry = client.post("/account/deletion/retry", json={"receipt": receipt})
-                self.assertEqual(first_retry.status_code, 202)
-                self.assertEqual(first_retry.json()["stores"]["postgres"], "complete")
-                self.assertEqual(first_retry.json()["stores"]["firebase"], "retry")
-                self.assertEqual(first_retry.json()["firebase_attempts"], 1)
-
-                second_retry = client.post("/account/deletion/retry", json={"receipt": receipt})
-                self.assertEqual(second_retry.status_code, 200)
-                self.assertEqual(second_retry.json()["status"], "complete")
-                self.assertEqual(second_retry.json()["firebase_attempts"], 2)
+                self.assertEqual(firebase_calls, [target_uid])
+                with Session(self.engine) as db:
+                    pending = db.scalars(select(DeletionJob)).one()
+                    self.assertEqual((pending.postgres_status, pending.firebase_status), ("complete", "retry"))
+                    self.assertEqual(pending.firebase_attempts, 1)
+                self.assertEqual(retention_service.run_cleanup()["deletion_jobs_attempted"], 1)
                 self.assertEqual(firebase_calls, [target_uid, target_uid])
-                self.assertEqual(client.post("/account/deletion/status", json={"receipt": receipt}).json()["status"], "complete")
+                with patch.dict(main.app.dependency_overrides):
+                    main.app.dependency_overrides.pop(verified_firebase_claims)
+                    main.app.dependency_overrides.pop(verified_firebase_uid)
+                    with self.assertLogs("buddy.api", level="INFO") as log:
+                        status = client.post("/account/deletion/status", json={"receipt": receipt}, headers={"X-Request-ID": receipt})
+                    self.assertNotIn(receipt, "\n".join(log.output))
+                    self.assertNotEqual(status.headers["x-request-id"], receipt)
+                    self.assertEqual(status.headers["cache-control"], "no-store")
+                    self.assertEqual(status.status_code, 200)
+                    self.assertEqual(status.json()["status"], "complete")
+                    self.assertEqual(set(status.json()), {"status", "stores"})
+                    self.assertNotIn("browser", status.json()["stores"])
+                    self.assertNotIn(receipt, status.text)
+                    for action in ("retry", "browser-cleared"):
+                        self.assertEqual(client.post(f"/account/deletion/{action}", json={"receipt": receipt}).status_code, 404)
 
                 with Session(self.engine) as db:
                     self.assertIsNone(db.get(User, target["user_id"]))
@@ -462,9 +492,11 @@ class IsolatedPostgreSQLPrivacyTests(unittest.TestCase):
                     self.assertEqual(db.scalar(select(func.count(MemoryConsent.user_id)).where(MemoryConsent.user_id == other["user_id"])), 1)
                     self.assertEqual(db.scalar(select(func.count(MemoryEvent.id)).where(MemoryEvent.user_id == other["user_id"])), 1)
                     self.assertEqual(db.scalar(select(func.count(AuditRequest.id)).where(AuditRequest.actor_user_id == other["user_id"])), 1)
-                    job = db.scalar(select(DeletionJob).where(DeletionJob.receipt_hash.is_not(None)))
+                    job = db.scalars(select(DeletionJob)).one()
                     self.assertIsNone(job.firebase_uid)
-                    self.assertEqual(job.receipt_hash, hashlib.sha256(receipt.encode("utf-8")).hexdigest())
+                    self.assertEqual(job.receipt_hash, deletion_service._receipt_hash(receipt))
+                    self.assertEqual(job.firebase_attempts, 2)
+                    self.assertEqual(job.browser_status, "pending")
                     self.assertEqual(job.subject_hash, deletion_service.subject_hash(target_uid))
                     self.assertIsNotNone(db.get(DeletionTombstone, deletion_service.subject_hash(target_uid)))
                     self.assertEqual(job.status, "complete")
@@ -475,4 +507,82 @@ class IsolatedPostgreSQLPrivacyTests(unittest.TestCase):
             main.app.dependency_overrides.pop(verified_firebase_claims, None)
             main.app.dependency_overrides.pop(verified_firebase_uid, None)
             main.app.dependency_overrides.pop(main.get_db, None)
+
+    def test_deletion_receipt_scope_expiry_legacy_and_rate_limit(self):
+        receipt, other_receipt, expired_receipt, legacy_receipt = (
+            secrets.token_urlsafe(32) for _ in range(4)
+        )
+        now = datetime.now(timezone.utc)
+        with Session(self.engine) as db:
+            for value, status, created_at, legacy in (
+                (receipt, "complete", now, False),
+                (other_receipt, "retry", now, False),
+                (expired_receipt, "pending", now - timedelta(days=31), False),
+                (legacy_receipt, "pending", now, True),
+            ):
+                uid = "synthetic-receipt-" + uuid.uuid4().hex
+                db.add(DeletionJob(
+                    receipt_hash=hashlib.sha256(value.encode()).hexdigest() if legacy else deletion_service._receipt_hash(value),
+                    subject_hash=deletion_service.subject_hash(uid),
+                    firebase_uid=None if status == "complete" else uid,
+                    request_id="synthetic-receipt-job",
+                    status=status,
+                    postgres_status="pending",
+                    audit_status="pending",
+                    firebase_status="pending",
+                    browser_status="pending",
+                    backup_status="retained_until_expiry",
+                    gemini_status="not_applicable",
+                    created_at=created_at,
+                ))
+            db.commit()
+            expired_job_id = db.scalar(select(DeletionJob.id).where(
+                DeletionJob.receipt_hash == deletion_service._receipt_hash(expired_receipt),
+            ))
+            legacy_job_id = db.scalar(select(DeletionJob.id).where(
+                DeletionJob.receipt_hash == hashlib.sha256(legacy_receipt.encode()).hexdigest(),
+            ))
+        with (
+            patch.dict(main.app.dependency_overrides, {main.get_db: self._override_db()}),
+            patch.object(main, "persist_request"),
+            patch.object(main, "_deletion_status_windows", OrderedDict()),
+            patch.object(deletion_service, "make_engine", return_value=self.engine),
+            patch.object(deletion_service, "delete_firebase_identity") as delete_firebase,
+            TestClient(main.app) as client,
+        ):
+            first = client.post("/account/deletion/status", json={"receipt": receipt})
+            second = client.post("/account/deletion/status", json={"receipt": other_receipt})
+            self.assertEqual((first.status_code, first.json()["status"]), (200, "complete"))
+            self.assertEqual((second.status_code, second.json()["status"]), (200, "retry"))
+            unknown = secrets.token_urlsafe(32)
+            for value in (unknown, expired_receipt, legacy_receipt, "invalid-format", "x" * 65, {"secret": receipt}):
+                response = client.post("/account/deletion/status", json={"receipt": value})
+                self.assertEqual(response.status_code, 404)
+                self.assertEqual(response.json(), {"detail": "Deletion receipt not found or expired."})
+            for action in ("retry", "browser-cleared"):
+                self.assertEqual(client.post(f"/account/deletion/{action}", json={"receipt": other_receipt}).status_code, 404)
+            delete_firebase.assert_not_called()
+            with Session(self.engine) as db:
+                other_job = db.scalar(select(DeletionJob).where(
+                    DeletionJob.receipt_hash == deletion_service._receipt_hash(other_receipt),
+                ))
+                self.assertEqual((other_job.status, other_job.browser_status), ("retry", "pending"))
+                self.assertEqual(db.get(DeletionJob, expired_job_id).status, "pending")
+                self.assertEqual(db.get(DeletionJob, legacy_job_id).status, "pending")
+
+            self.assertEqual(deletion_service.process_pending_deletions(), 3)
+            self.assertEqual(delete_firebase.call_count, 3)
+            with Session(self.engine) as db:
+                for job_id in (expired_job_id, legacy_job_id):
+                    self.assertEqual(db.get(DeletionJob, job_id).status, "complete")
+                    self.assertIsNone(db.get(DeletionJob, job_id).firebase_uid)
+
+            with patch.object(main, "DELETION_STATUS_LIMIT", 2), patch.object(main, "_deletion_status_windows", OrderedDict()):
+                for _ in range(2):
+                    self.assertEqual(client.post("/account/deletion/status", json={"receipt": unknown}).status_code, 404)
+                with patch.object(main, "job_for_receipt") as lookup:
+                    limited = client.post("/account/deletion/status", json={"receipt": receipt})
+                    self.assertEqual(limited.status_code, 429)
+                    self.assertEqual(limited.headers["retry-after"], "60")
+                    lookup.assert_not_called()
 

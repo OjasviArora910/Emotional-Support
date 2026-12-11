@@ -6,11 +6,13 @@ from datetime import datetime
 from uuid import UUID
 
 from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
 
 from app import main
 from app.db.models import Conversation, SavedChatPurge
 from app.db.session import make_engine, SessionLocal
 from app.services import saved_chat_cache as cache
+from app.services import metrics, telemetry
 from app.services.audit import add_source, begin_request, end_request, persist_request, set_actor
 from app.services.deletion import lock_active_user
 from fastapi import HTTPException
@@ -20,6 +22,7 @@ logger = logging.getLogger("buddy.saved_chat_worker")
 
 
 async def persist_one(redis, engine):
+    started_ns = time.time_ns()
     member = cache.queued_member(redis)
     if member is None:
         return False
@@ -44,20 +47,37 @@ async def persist_one(redis, engine):
             # Another worker or deletion already handled the entry.
             cache.acknowledge(redis, member)
             return True
-        started = time.perf_counter()
-        prior = cache.saved_message(db, conversation_id, request_id)
-        assistant = cache.saved_message(db, conversation_id, f"{request_id}:assistant")
-        if assistant is None:
-            user_message, assistant = cache.persist_exchange(db, conversation, exchange, prior)
-        else:
-            user_message = prior
-            db.commit()
-        logger.info("saved_chat_persist outcome=committed elapsed_ms=%.3f", (time.perf_counter() - started) * 1000)
+        parent, attributes = telemetry.worker_parent(exchange, started_ns)
+        with telemetry.span("buddy.saved_chat.worker", attributes, parent=parent,
+                            kind=telemetry.trace.SpanKind.CONSUMER, start_time=started_ns) as worker_span:
+            started = time.perf_counter()
+            prior = cache.saved_message(db, conversation_id, request_id)
+            assistant = cache.saved_message(db, conversation_id, f"{request_id}:assistant")
+            with telemetry.span("buddy.saved_chat.postgres_commit", {
+                "buddy.operation": "commit",
+            }, kind=telemetry.trace.SpanKind.CLIENT) as commit_span:
+                try:
+                    if assistant is None:
+                        user_message, assistant = cache.persist_exchange(db, conversation, exchange, prior)
+                        result = "committed"
+                    else:
+                        user_message = prior
+                        db.commit()
+                        result = "already_saved"
+                except SQLAlchemyError:
+                    if metrics.enabled():
+                        metrics.COMMIT_FAILURES.inc()
+                    raise
+                if metrics.enabled():
+                    metrics.COMMITS.labels(result).inc()
+                commit_span.set_attribute("buddy.outcome", result)
+            logger.info("saved_chat_persist outcome=committed elapsed_ms=%.3f", (time.perf_counter() - started) * 1000)
 
-        # If an outage fallback won the database transaction, use its transcript
-        # and let its original post-save logic own the side effects.
-        if user_message is not None and assistant.created_at == datetime.fromisoformat(exchange["messages"][-1]["created_at"]):
-            await _after_commit(db, engine, user, conversation, user_message, exchange)
+            # If an outage fallback won the database transaction, use its transcript
+            # and let its original post-save logic own the side effects.
+            if user_message is not None and assistant.created_at == datetime.fromisoformat(exchange["messages"][-1]["created_at"]):
+                await _after_commit(db, engine, user, conversation, user_message, exchange)
+            worker_span.set_attribute("buddy.outcome", "persisted")
 
     cache.acknowledge(redis, member)
     return True
@@ -106,6 +126,10 @@ async def run():
     if not cache.configured():
         raise SystemExit("Set the backend REDIS_URL before starting the Saved Chat worker.")
     engine = make_engine()
+    try:
+        metrics.start_worker_endpoint()
+    except (OSError, ValueError) as exc:
+        logger.warning("saved_chat_worker_metrics outcome=unavailable error_type=%s", type(exc).__name__)
     while True:
         try:
             redis = cache.client()

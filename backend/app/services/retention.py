@@ -7,11 +7,10 @@ from sqlalchemy.orm import Session
 
 from app.db.models import AuditRequest, DeletionJob, Memory, MemoryEvent
 from app.db.session import SessionLocal, make_engine
-from app.services.deletion import process_pending_deletions
+from app.services.deletion import DELETION_RECEIPT_RETENTION_DAYS, process_pending_deletions
 from app.services.memory import content_fingerprint
 
 AUDIT_RETENTION_DAYS = 90
-DELETION_RECEIPT_RETENTION_DAYS = 30
 
 
 def cleanup_expired_records(db: Session, now: datetime | None = None) -> dict[str, int]:

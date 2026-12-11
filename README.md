@@ -69,7 +69,9 @@ Both chat modes send text to Gemini for inference. Quick Chat does not save its 
 | Topic | Where to start |
 | --- | --- |
 | Backend tests | From `backend`, run `python -m unittest discover -s tests -v` with the virtual environment active. Use a disposable database for integration tests. |
-| Frontend build | From `frontend`, run `npm run build`. |
+| Frontend checks | From `frontend`, run `npm run typecheck`, `npm test` and `npm run build`. |
+| Safety and reply checks | From `backend`, run `python tests/test_safety_phrases.py` (with `PYTHONPATH=.`) and `python scripts/eval_replies.py` (calls live Gemini and uses quota). |
+| Deployment | [Deployment checklist](docs/deployment.md) |
 | Testing and evaluation | [Testing guide](docs/testing.md) · [Reply quality review](docs/chat-reply-quality-review.md) |
 | Data and memory | [Database schema](docs/database-schema.md) · [Memory engine](docs/memory-engine.md) |
 | Authentication and routing | [Authentication flow](docs/authentication-flow.md) · [Defensive architecture](docs/week-10-defensive-architecture.md) |

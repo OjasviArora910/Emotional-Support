@@ -165,7 +165,8 @@ def _snapshot(rows, watermark):
 
 
 def build_exchange(conversation, request_id, message, reply, history, *, risk,
-                   followup_id, followup_at, first_exchange, generate_title, extract, audit_request_id):
+                   followup_id, followup_at, first_exchange, generate_title, extract, audit_request_id,
+                   provider_stopped=False, safety_notice=None):
     sent_at = datetime.now(timezone.utc)
     previous = max((row.created_at for row in history), default=conversation.updated_at)
     sent_at = max(sent_at, previous + timedelta(microseconds=1))
@@ -179,6 +180,8 @@ def build_exchange(conversation, request_id, message, reply, history, *, risk,
     return {
         "messages": [_pack(row) for row in rows],
         "risk": risk,
+        "safety_notice": risk if safety_notice is None else safety_notice,
+        "provider_stopped": provider_stopped,
         "followup_id": str(followup_id) if followup_id else None,
         "followup_at": followup_at.isoformat() if followup_at else None,
         "first_exchange": first_exchange,
@@ -218,6 +221,13 @@ def enqueue(redis, conversation, request_id, context, exchange):
 def queued_member(redis):
     members = redis.zrange(QUEUE, 0, 0)
     return members[0] if members else None
+
+
+def queue_snapshot(redis):
+    """Read size and oldest enqueue score atomically without fetching any exchanges."""
+    with redis.pipeline() as pipeline:
+        pending, oldest = pipeline.zcard(QUEUE).zrange(QUEUE, 0, 0, withscores=True).execute()
+    return pending, oldest[0][1] if oldest else None
 
 
 _ACKNOWLEDGE = """
@@ -291,10 +301,11 @@ def persist_exchange(db, conversation, exchange, prior=None):
             followup_at = datetime.fromisoformat(exchange["followup_at"])
             if followed_at is None or followed_at < followup_at:
                 followup.last_followed_up_at = followup_at
-    if exchange["risk"]:
+    if exchange["risk"] or exchange.get("provider_stopped"):
+        reason = "safety_risk" if exchange["risk"] else "provider_safety_stop"
         db.add(MemoryEvent(
             user_id=conversation.user_id, memory_id=None, event_type="extraction_completed",
-            event_metadata={"message_id": str(user_message.id), "outcomes": {"rejected": 1, "reason": "safety_risk"}},
+            event_metadata={"message_id": str(user_message.id), "outcomes": {"rejected": 1, "reason": reason}},
         ))
     db.commit()
     return user_message, assistant

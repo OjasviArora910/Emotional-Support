@@ -5,6 +5,7 @@ import { useRouter } from 'next/navigation';
 import { createUserWithEmailAndPassword, GoogleAuthProvider, reload, sendEmailVerification, sendPasswordResetEmail, signInWithEmailAndPassword, signInWithPopup, User, verifyBeforeUpdateEmail } from 'firebase/auth';
 import { firebaseAuth } from '../../lib/firebase';
 import { logClientDiagnostic, newRequestId } from '../../lib/api';
+import { LanguageToggle, useT } from '../../lib/i18n';
 
 function friendlyAuthError(error: unknown, signingUp: boolean): string {
   const code = typeof error === 'object' && error !== null && 'code' in error
@@ -28,6 +29,7 @@ function friendlyAuthError(error: unknown, signingUp: boolean): string {
 
 export default function Login({ initialSignup = false }: { initialSignup?: boolean }) {
   const router = useRouter();
+  const t = useT();
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
@@ -191,17 +193,17 @@ export default function Login({ initialSignup = false }: { initialSignup?: boole
   return (
     <main className="centerPage">
       <div className="authCard">
-        <Link className="back" href="/">← Back</Link>
-        <div className="brand centerBrand">buddy<span className="branddot">.</span></div>
-        <h1>{signup ? 'Create your space' : 'Welcome back'}</h1>
-        <p>{signup ? 'Create a space for your conversations and saved details.' : 'Sign in to reopen your conversations and saved details.'}</p>
+        <Link className="back" href="/">{t('← Back')}</Link> <LanguageToggle />
+        <div className="brand centerBrand"><span className="brandWordmark">Buddy</span></div>
+        <h1>{signup ? t('Create your space') : t('Welcome back')}</h1>
+        <p>{signup ? t('Create a space for your conversations and saved details.') : t('Sign in to reopen your conversations and saved details.')}</p>
         <button className="google" type="button" onClick={google} disabled={busy}>
-          Continue with Google
+          {t('Continue with Google')}
         </button>
-        <div className="or">or use your email</div>
+        <div className="or">{t('or use your email')}</div>
         <form onSubmit={emailAuth} noValidate>
           <label>
-            Email
+            {t('Email')}
             <input
               type="email"
               pattern="[^\\s@]+@[^\\s@]+\\.[^\\s@]+"
@@ -213,7 +215,7 @@ export default function Login({ initialSignup = false }: { initialSignup?: boole
             />
           </label>
           <div className="authPassword">
-            <label htmlFor="password">Password</label>
+            <label htmlFor="password">{t('Password')}</label>
             <div className="passwordField">
               <input
                 id="password"
@@ -224,32 +226,32 @@ export default function Login({ initialSignup = false }: { initialSignup?: boole
                 minLength={6}
                 value={password}
                 onChange={(event) => { setPassword(event.target.value); setError(''); }}
-                placeholder="At least 6 characters"
+                placeholder={t('At least 6 characters')}
               />
               <button
                 className="passwordToggle"
                 type="button"
-                aria-label={showPassword ? 'Hide password' : 'Show password'}
+                aria-label={showPassword ? t('Hide password') : t('Show password')}
                 onMouseDown={(event) => event.preventDefault()}
                 onClick={togglePasswordVisibility}
               >
-                {showPassword ? 'Hide password' : 'Show password'}
+                {showPassword ? t('Hide password') : t('Show password')}
               </button>
             </div>
           </div>
           <button className="primary" disabled={busy}>
-            {busy ? 'Please wait…' : signup ? 'Create account' : 'Sign in'}
+            {busy ? t('Please wait…') : signup ? t('Create account') : t('Sign in')}
           </button>
         </form>
-        {busy && <p className="success" role="status" aria-live="polite">Please wait while we securely connect your account…</p>}
-        {!signup && <button className="switch" type="button" onClick={() => void resetPassword()} disabled={busy}>Forgot password?</button>}
-        {error && <p role="alert" className="error">{error}</p>}
-        {notice && <p role="status" className="success">{notice}</p>}
-        {verificationUser && <div className="memoryActions"><button type="button" onClick={() => void resendVerification()} disabled={busy}>Resend link / correct email</button><button type="button" onClick={() => void checkVerification()} disabled={busy}>I verified — check again</button></div>}
+        {busy && <p className="success" role="status" aria-live="polite">{t('Please wait while we securely connect your account…')}</p>}
+        {!signup && <button className="switch" type="button" onClick={() => void resetPassword()} disabled={busy}>{t('Forgot password?')}</button>}
+        {error && <p role="alert" className="error">{t(error)}</p>}
+        {notice && <p role="status" className="success">{t(notice)}</p>}
+        {verificationUser && <div className="memoryActions"><button type="button" onClick={() => void resendVerification()} disabled={busy}>{t('Resend link / correct email')}</button><button type="button" onClick={() => void checkVerification()} disabled={busy}>{t('I verified — check again')}</button></div>}
         <p className="switch">
-          {signup ? 'Already have an account?' : 'New to Buddy?'}{' '}
+          {signup ? t('Already have an account?') : t('New to Buddy?')}{' '}
           <button type="button" onClick={toggleMode} disabled={busy}>
-            {signup ? 'Sign in' : 'Create account'}
+            {signup ? t('Sign in') : t('Create account')}
           </button>
         </p>
       </div>

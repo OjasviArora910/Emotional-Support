@@ -5,13 +5,14 @@ import logging
 import os
 import re
 from datetime import datetime, timedelta, timezone
-from typing import Literal
+from typing import Literal, get_args
 
 import httpx
 from pydantic import BaseModel, Field, ValidationError
-from sqlalchemy import cast, delete, func, select, String, text
+from sqlalchemy import cast, delete, func, inspect, select, String, text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
 
 from app.db.models import Conversation, Memory, MemoryConsent, MemoryEmbedding, MemoryEvent, Message, User
 from app.services.gemini_client import api_key_for, post_json
@@ -22,7 +23,6 @@ from app.services.deletion import lock_active_user
 
 Category = Literal["user_profile", "relationships", "life_events", "preferences", "open_threads"]
 logger = logging.getLogger("buddy.memory")
-_EXTRACTION_LOCK_CLASS = 1112888409
 
 def content_fingerprint(content: str) -> str:
     """Hash normalized memory text for deletion suppression without retaining it."""
@@ -69,6 +69,34 @@ class Resolution(BaseModel):
 class CandidateList(BaseModel):
     memories: list[Candidate] = Field(default_factory=list, max_length=3)
     resolutions: list[Resolution] = Field(default_factory=list, max_length=3)
+
+# Without this the model invents its own field names and every result is discarded.
+_NULLABLE_TEXT = {"type": "STRING", "nullable": True}
+EXTRACTION_SCHEMA = {
+    "type": "OBJECT",
+    "properties": {
+        "memories": {"type": "ARRAY", "maxItems": 3, "items": {
+            "type": "OBJECT",
+            "properties": {
+                "content": {"type": "STRING"},
+                "category": {"type": "STRING", "enum": list(get_args(Category))},
+                "sensitive": {"type": "BOOLEAN"},
+                "confidence": {"type": "NUMBER"},
+                "evidence": {"type": "STRING"},
+                "event_at": _NULLABLE_TEXT,
+                "replaces_memory_id": _NULLABLE_TEXT,
+                "follow_up_question": _NULLABLE_TEXT,
+            },
+            "required": ["content", "category", "sensitive", "confidence", "evidence"],
+        }},
+        "resolutions": {"type": "ARRAY", "maxItems": 3, "items": {
+            "type": "OBJECT",
+            "properties": {"memory_id": {"type": "STRING"}, "evidence": {"type": "STRING"}},
+            "required": ["memory_id", "evidence"],
+        }},
+    },
+    "required": ["memories", "resolutions"],
+}
 
 def _tokens(text: str) -> set[str]:
     return set(re.findall(r"[a-zA-Z]{3,}|[\u0900-\u097f]{2,}", text.casefold()))
@@ -259,12 +287,24 @@ async def embed_text(text: str, task_type: str = "RETRIEVAL_DOCUMENT") -> list[f
     if not isinstance(values, list) or len(values) != 768 or not all(isinstance(x, (int, float)) for x in values): raise ValueError("Invalid Gemini embedding")
     return values
 
+def _current_memory(db: Session, memory: Memory) -> Memory | None:
+    """Reload a stored row, which may have changed while the provider was working."""
+    state = inspect(memory, raiseerr=False)
+    if state is None or state.identity is None:
+        return memory
+    return db.get(Memory, memory.id, populate_existing=True)
+
 async def extract_and_store(
     db: Session, user: User, conversation_id, messages: list[dict], existing: list[Memory],
     source_message_ids: list[object] | None = None, outcome: dict | None = None, commit: bool = True,
+    still_wanted=None,
 ) -> list[dict]:
-    """Extract user-evidenced facts; durable completion markers share the memory transaction."""
-    lock_active_user(db, user.id)
+    """Extract user-evidenced facts; durable completion markers share the memory transaction.
+
+    No row lock is held while waiting on the provider: the account, consent and
+    existing memories are checked again under the lock before anything is written.
+    """
+    await run_in_threadpool(lock_active_user, db, user.id)
     outcomes = outcome if outcome is not None else _outcomes()
     suggestions: list[dict] = []
     active_consent = db.scalar(select(MemoryConsent.id).where(
@@ -305,9 +345,10 @@ async def extract_and_store(
             "conversation": safe_messages[-12:],
             "existing_memories": safe_existing,
         }, ensure_ascii=False)}]}],
-        "generationConfig": {"temperature": 0.1, "maxOutputTokens": 900, "responseMimeType": "application/json"},
+        "generationConfig": {"temperature": 0.1, "maxOutputTokens": 900, "responseMimeType": "application/json", "responseSchema": EXTRACTION_SCHEMA},
     }
     model = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+    db.commit()
     try:
         response = await post_json("memory", "generateContent", model, payload, 25)
         raw = "".join(part.get("text", "") for part in response.json()["candidates"][0]["content"]["parts"] if isinstance(part, dict))
@@ -320,6 +361,25 @@ async def extract_and_store(
         outcomes["invalid_output"] += 1
         _log_outcomes(outcomes)
         return suggestions
+
+    use_vectors = vector_schema_available(db)
+    vectors: dict[str, list[float]] = {}
+    if use_vectors:
+        db.commit()
+        for item in parsed_candidates.memories:
+            content = sanitize_text(item.content).value
+            try:
+                vectors[content] = await embed_text(content)
+            except Exception:
+                pass  # lexical retrieval remains available
+
+    await run_in_threadpool(lock_active_user, db, user.id)
+    if still_wanted is not None and not still_wanted():
+        return suggestions
+    existing[:] = [
+        memory for memory in (_current_memory(db, item) for item in existing)
+        if memory is not None and memory.status == "active"
+    ]
 
     # Recheck consent after the provider call and lock its row so a concurrent
     # opt-out is ordered before or after this extraction transaction.
@@ -345,7 +405,6 @@ async def extract_and_store(
             MemoryEvent.user_id == user.id, MemoryEvent.event_type.in_(["deleted", "expired", "superseded"]),
             MemoryEvent.event_metadata["content_fingerprint"].astext.is_not(None),
         )))
-    use_vectors = vector_schema_available(db)
     preferences = {"user_profile", "relationships", "preferences"}
     saved_total = db.scalar(select(func.count(Memory.id)).where(Memory.user_id == user.id, Memory.status == "active")) or 0
     now = datetime.now(timezone.utc)
@@ -407,6 +466,9 @@ async def extract_and_store(
         if dup and not replacement:
             outcomes["duplicate"] += 1
             continue
+        # Never rely on the model alone to keep sensitive facts out of automatic memory.
+        if _TRANSCRIPT_SENSITIVE.search(f"{item.content} {item.evidence}"):
+            item.sensitive = True
         candidate = {
             "content": item.content, "category": item.category, "sensitive": item.sensitive,
             "replaces_memory_id": str(replacement.id) if replacement else None,
@@ -445,10 +507,7 @@ async def extract_and_store(
             follow_up = event + timedelta(days=1)
         else:
             expiry = now + timedelta(days=365)
-        try:
-            vector = await embed_text(item.content) if use_vectors else None
-        except Exception:
-            vector = None  # lexical retrieval remains available
+        vector = vectors.get(item.content)
         if replacement:
             if content_fingerprint(replacement.content) != content_fingerprint(item.content):
                 db.add(MemoryEvent(user_id=user.id, memory_id=None, event_type="superseded", event_metadata={"content_fingerprint": content_fingerprint(replacement.content)}))
@@ -496,13 +555,10 @@ async def extract_and_store(
 
 async def process_one_pending_extraction(db: Session, user: User, exclude_message_ids: set[str] | None = None) -> tuple[list[dict], set[str], dict[str, int]]:
     """Retry one oldest unprocessed opted-in user message from PostgreSQL."""
-    lock_active_user(db, user.id)
+    await run_in_threadpool(lock_active_user, db, user.id)
     attempted: set[str] = set()
     outcomes = _outcomes()
     suggestions: list[dict] = []
-    key2 = int(user.id.int & 0x7fffffff)
-    lock = select(func.pg_advisory_xact_lock(_EXTRACTION_LOCK_CLASS, key2))
-    db.execute(lock)
     try:
         consent = db.scalar(select(MemoryConsent).where(MemoryConsent.user_id == user.id, MemoryConsent.consent_scope == "automatic", MemoryConsent.revoked_at.is_(None)).order_by(MemoryConsent.granted_at.desc()).limit(1))
         if consent is None:
@@ -534,10 +590,17 @@ async def process_one_pending_extraction(db: Session, user: User, exclude_messag
             Memory.user_id == user.id, Memory.status == "active", Memory.sensitivity == "non_sensitive",
             (Memory.expires_at.is_(None) | (Memory.expires_at > now)),
         ).order_by(Memory.updated_at.desc()).limit(80)))
+        message_id = message.id
+
+        def still_pending() -> bool:
+            # The chat may have been deleted, or another request may have finished first.
+            return db.scalar(pending_query.where(Message.id == message_id).limit(1)) is not None
+
         suggestions = await extract_and_store(
             db, user, message.conversation_id,
             [{"role": "user", "content": message.content}], existing,
             source_message_ids=[message.id], outcome=outcomes, commit=False,
+            still_wanted=still_pending,
         )
         if outcomes["provider_failure"] or outcomes["invalid_output"]:
             db.rollback()
@@ -594,6 +657,8 @@ async def retrieve(db: Session, user: User, query: str) -> list[Memory]:
             for memory in result:
                 add_source("memory", memory.id)
             return result
+    except SQLAlchemyError:
+        db.rollback()  # A failed statement would otherwise break every later query.
     except Exception:
         pass
     return lexical_retrieve(db, user, query)

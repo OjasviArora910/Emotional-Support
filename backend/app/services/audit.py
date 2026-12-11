@@ -1,4 +1,5 @@
 """Request-scoped, data-minimizing audit collection."""
+from contextlib import contextmanager
 from contextvars import ContextVar, Token
 from dataclasses import dataclass, field
 from decimal import Decimal
@@ -10,6 +11,7 @@ from sqlalchemy.orm import Session
 
 from app.db.models import AuditOperation, AuditRequest, AuditSource, User
 from app.db.session import make_engine
+from app.services import metrics, telemetry
 from app.services.pii import sanitize_audit_summary
 from app.services.pricing import PRICING_AS_OF, TOKEN_PRICES_PER_MILLION
 
@@ -99,6 +101,7 @@ CHAT_STAGES = (
     "classification",
     "conversation_history",
     "memory_retrieval",
+    "prompt_assembly",
     "reply_generation",
     "output_validation",
     "chat_persistence",
@@ -121,6 +124,15 @@ def record_stage_timing(stage: str, duration_ms: int | str) -> None:
     context = _AUDIT_CONTEXT.get()
     if context is not None and stage in CHAT_STAGES:
         context.stage_timings[stage] = max(0, duration_ms) if isinstance(duration_ms, int) else duration_ms
+
+
+@contextmanager
+def timed_stage(stage: str):
+    started = time.monotonic()
+    try:
+        yield
+    finally:
+        record_stage_timing(stage, int((time.monotonic() - started) * 1000))
 
 
 def operation_summaries() -> list[str]:
@@ -182,6 +194,20 @@ def record_gemini_operation(
         if usage is not None and (value := _token_count(usage, key)) is not None
     }
     cost, partial = _estimate(model, operation, safe_usage)
+    metrics.record_provider(purpose, safe_usage, cost, partial)
+    if purpose in {"chat", "classifier"}:
+        span = telemetry.trace.get_current_span()
+        if span.is_recording():
+            span.set_attributes({
+                "buddy.outcome": outcome,
+                "buddy.duration_ms": max(0, latency_ms),
+                **{f"buddy.tokens.{key}": value for key, value in safe_usage.items() if value < 2**63},
+            })
+            if cost is not None:
+                span.set_attributes({
+                    "buddy.estimated_cost_usd": float(cost),
+                    "buddy.cost_estimate_partial": partial,
+                })
     context.operations.append(OperationRecord(
         provider="gemini",
         operation=operation,
@@ -263,10 +289,3 @@ def persist_request(context: AuditContext, engine=None) -> bool:
         )
         db.commit()
     return True
-
-
-def persist_anonymous_request(context: AuditContext) -> bool:
-    """Keep anonymous requests, but never let a deleted actor be relabeled anonymous."""
-    if context.actor_user_id is not None:
-        return False
-    return persist_request(context)

@@ -14,6 +14,7 @@ from sqlalchemy.orm import Session
 
 load_dotenv()
 from app import main
+from app.services.chat_router import ClassifierResult
 from app.auth.firebase_auth import verified_firebase_claims, verified_firebase_uid
 from app.db.models import Conversation, Memory, MemoryEvent, Message, User
 from app.services import memory as memory_service
@@ -22,6 +23,10 @@ from app.db.session import make_engine
 
 class PostgreSQLRouteTests(unittest.TestCase):
     def setUp(self):
+        # Hermetic routing: never depend on a live classifier call.
+        self.enterContext(patch.object(main, "classify_ambiguous_request", new=AsyncMock(
+            return_value=ClassifierResult(intent="conversation", confidence=0.99),
+        )))
         try:
             self.engine = make_engine()
             with self.engine.connect() as connection:
@@ -47,7 +52,7 @@ class PostgreSQLRouteTests(unittest.TestCase):
         main.app.dependency_overrides[verified_firebase_claims] = lambda: claims
         main.app.dependency_overrides[verified_firebase_uid] = lambda: claims["uid"]
 
-        async def mocked_gemini(messages, memories=(), past_excerpts=(), followup=None, display_name=None):
+        async def mocked_gemini(messages, memories=(), past_excerpts=(), followup=None, display_name=None, language_preference=None):
             captured.append((list(messages), list(memories), list(past_excerpts)))
             return "I have a relevant detail from an earlier chat." if past_excerpts else "I don't have that detail yet."
 
@@ -157,7 +162,8 @@ class PostgreSQLRouteTests(unittest.TestCase):
                     self.assertEqual(first.status_code, 200)
                     self.assertEqual(retry.json()["reply"], first.json()["reply"])
                     self.assertEqual(gemini.await_count, 1)
-                    self.assertEqual(len(gemini.await_args.args[1]), 1)
+                    # A new chat's first turn does not pull saved memories.
+                    self.assertEqual(len(gemini.await_args.args[1]), 0)
                     second_cid = client.post("/conversations", json={"title": "Second thread"}).json()["id"]
                     second = client.post("/chat", headers=headers, json={"mode": "account", "message": "Let's talk about hiking", "conversation_id": second_cid, "request_id": "second-thread"})
                     self.assertEqual(second.status_code, 200)
@@ -194,7 +200,7 @@ class PostgreSQLRouteTests(unittest.TestCase):
         main.app.dependency_overrides[verified_firebase_claims] = lambda: claims
         main.app.dependency_overrides[verified_firebase_uid] = lambda: claims["uid"]
 
-        async def mocked_gemini(messages, memories=(), past_excerpts=(), followup=None, display_name=None):
+        async def mocked_gemini(messages, memories=(), past_excerpts=(), followup=None, display_name=None, language_preference=None):
             facts = [memory.content for memory in memories]
             captured.append((facts, messages[-1]["content"]))
             return next((fact for fact in facts if "dog's name" in fact), "I don't have that detail.")
@@ -328,7 +334,7 @@ class PostgreSQLRouteTests(unittest.TestCase):
             async def __aexit__(self, *_): return None
             async def post(self, *_args, **_kwargs): return ProviderResponse()
 
-        async def mocked_gemini(messages, memories=(), past_excerpts=(), followup=None, display_name=None):
+        async def mocked_gemini(messages, memories=(), past_excerpts=(), followup=None, display_name=None, language_preference=None):
             facts = [memory.content for memory in memories]
             captured.append((messages[-1]["content"], facts))
             return "I remember your crop disease detection project." if facts else "I don't have that detail."
@@ -363,9 +369,11 @@ class PostgreSQLRouteTests(unittest.TestCase):
                     academic = ask("What do you know about my academic record?")
                     self.assertEqual(academic.status_code, 200)
                     self.assertEqual(captured[-1][1], [saved[0]["content"]])
+                    calls_before = len(captured)
                     unrelated = ask("What's my cat's name?")
                     self.assertEqual(unrelated.status_code, 200)
-                    self.assertEqual(captured[-1][1], [])
+                    # Nothing matches, so Buddy says so without calling the model.
+                    self.assertEqual(len(captured), calls_before)
 
                     employment = client.post("/memories", json={"content": "I work as a nurse at a clinic.", "category": "user_profile", "retention_days": 30})
                     self.assertEqual(employment.status_code, 200)
@@ -415,7 +423,7 @@ class PostgreSQLRouteTests(unittest.TestCase):
                     item = {"content": "My cat's name is Prii", "category": "relationships", "sensitive": False, "confidence": .99, "evidence": "My cat's name is Prii"}
                 generated = {"memories": [item] if item else []}
                 return ProviderResponse({"candidates": [{"content": {"parts": [{"text": json.dumps(generated)}]}}]})
-        async def mocked_gemini(messages, memories=(), past_excerpts=(), followup=None, display_name=None):
+        async def mocked_gemini(messages, memories=(), past_excerpts=(), followup=None, display_name=None, language_preference=None):
             facts = [memory.content for memory in memories]
             captured.append((messages[-1]["content"], facts))
             return next((fact for fact in facts if "cat's name" in fact), "I don't have your cat's name yet.")
@@ -439,12 +447,15 @@ class PostgreSQLRouteTests(unittest.TestCase):
                     self.assertIn("will retry", first.json()["memory_notice"])
                     self.assertEqual(client.get("/memories").json(), [])
 
+                    # A recall question never retries extraction; the next ordinary turn does.
+                    retried = client.post("/chat", headers=headers, json={"mode": "account", "message": "I fed her this morning", "conversation_id": first_thread})
+                    self.assertEqual(retried.status_code, 200)
+                    self.assertEqual(retried.json()["memory_notice"], "A detail was saved to What Buddy remembers.")
                     recall_thread = client.post("/conversations", json={"title": "New conversation"}).json()["id"]
                     recalled = client.post("/chat", headers=headers, json={"mode": "account", "message": "What's my cat's name?", "conversation_id": recall_thread})
                     self.assertEqual(recalled.status_code, 200)
                     self.assertEqual(recalled.json()["reply"], "My cat's name is Prii")
                     self.assertEqual(captured[-1], ("What's my cat's name?", ["My cat's name is Prii"]))
-                    self.assertEqual(recalled.json()["memory_notice"], "A detail was saved to What Buddy remembers.")
                     listed = client.get("/memories").json()
                     self.assertEqual(len(listed), 1)
                     memory_id = listed[0]["id"]

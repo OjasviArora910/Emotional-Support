@@ -15,7 +15,9 @@ def _database_url() -> str:
 @lru_cache(maxsize=1)
 def make_engine():
     return create_engine(_database_url(), pool_pre_ping=True, pool_size=5, max_overflow=5,
-                         pool_timeout=10, connect_args={"connect_timeout": 5})
+                         pool_timeout=10,
+                         # Backstop: a lock wait fails with a retryable error instead of hanging.
+                         connect_args={"connect_timeout": 5, "options": "-c lock_timeout=10000"})
 
 
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, expire_on_commit=False)

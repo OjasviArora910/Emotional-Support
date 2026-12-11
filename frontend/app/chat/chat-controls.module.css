@@ -3,7 +3,7 @@
 .loadOlder {
   border: 0;
   border-radius: 10px;
-  padding: 11px 12px;
+  padding: 10px 12px;
   text-align: left;
   color: #53675a;
   background: transparent;
@@ -15,22 +15,100 @@
   font-weight: 600;
 }
 
+.newConversation:not(:disabled):hover {
+  background: var(--sage);
+}
+
 .conversationList {
   display: grid;
-  gap: 4px;
+  gap: 3px;
   max-height: 45vh;
   overflow: auto;
+  padding: 2px;
+  scroll-padding-block: 4px;
+}
+
+.conversationRow {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  border-radius: 10px;
+}
+
+.conversationRow:hover {
+  background: #eef3ed;
+}
+
+.conversationRow.selected {
+  background: #e6ece5;
+  box-shadow: inset 2px 0 var(--accent);
 }
 
 .conversationLink {
+  min-height: 40px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.conversationLink:hover,
-.conversationLink.selected {
-  background: #e6ece5;
+.selected .conversationLink {
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.rowActions {
+  display: contents;
+}
+
+.actionToggle {
+  display: grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  margin-inline: 2px;
+  padding: 0;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--accent);
+  -webkit-tap-highlight-color: transparent;
+}
+
+.actionToggle:hover,
+.actionToggle:active,
+.actionToggle[aria-expanded="true"] {
+  background: var(--sage);
+}
+
+.actionMenu {
+  grid-column: 1 / -1;
+  display: grid;
+  gap: 2px;
+  margin: 0 4px 4px;
+  padding: 4px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: white;
+}
+
+.actionMenu button {
+  min-height: 36px;
+  padding: 8px 10px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--ink);
+  text-align: left;
+  font-size: 13px;
+}
+
+.actionMenu button:last-child {
+  color: #9a5252;
+}
+
+.actionMenu button:not(:disabled):hover,
+.actionMenu button:focus-visible {
+  background: #eef3ed;
 }
 
 .accountName {
@@ -43,14 +121,6 @@
   align-self: center;
   background: white;
   border: 1px solid #e8e9e4;
-}
-
-.headerAction {
-  border: 0;
-  padding: 0;
-  background: transparent;
-  color: inherit;
-  font-size: inherit;
 }
 
 .voiceLanguage {
@@ -73,32 +143,45 @@
 }
 
 @media (max-width: 750px) {
-  .conversationList {
-    display: none;
-  }
-
   .mobileConversationControls {
-    display: flex;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: start;
     gap: 8px;
     padding: 8px 12px;
     background: white;
     border-bottom: 1px solid #e8e9e4;
   }
 
-  .mobileConversationControls select {
-    flex: 1;
-    min-width: 0;
-    border: 1px solid #e8e9e4;
-    border-radius: 8px;
-    padding: 8px;
-    background: white;
+  .mobileConversationList summary {
+    min-height: 44px;
+    padding: 12px 10px;
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    color: var(--accent);
+    cursor: pointer;
+    font-size: 13px;
   }
 
-  .mobileConversationControls button {
-    border: 0;
-    border-radius: 8px;
-    padding: 8px 12px;
-    color: #53675a;
-    background: #e6ece5;
+  .mobileConversationList .conversationList {
+    max-height: 32vh;
+    margin-top: 4px;
+  }
+
+  .mobileConversationList p {
+    margin: 10px;
+    color: var(--muted);
+    font-size: 13px;
+  }
+
+  .mobileConversationControls .newConversation,
+  .conversationLink,
+  .actionToggle,
+  .actionMenu button {
+    min-height: 44px;
+  }
+
+  .actionToggle {
+    width: 44px;
   }
 }

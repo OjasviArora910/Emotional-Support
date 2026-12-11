@@ -10,4 +10,6 @@ Backend (PostgreSQL required for the integration files): `.venv\Scripts\python.e
 
 Frontend: `npm run build` (Turbopack, includes TypeScript). Diagnostics are `[buddy.diagnostic]` browser console entries (`operation`, `route_template`, `status`, `elapsed_ms`, `request_id`); the same `request_id` appears in the backend `http_request` log line (`buddy.api` logger, INFO). `app.main` configures the `buddy` loggers itself, so plain `uvicorn app.main:app` prints them.
 
+Tests never call Gemini: `tests/fake_gemini.py` replaces only the network, and the application has no mock mode. To check the real integration, run `python scripts/eval_replies.py` from `backend` (uses quota).
+
 Mocked results are not live verification. Live Gemini, Firebase email delivery and Google sign-in need network access to those services.
